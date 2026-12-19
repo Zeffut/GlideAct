@@ -1,0 +1,58 @@
+# GlideAct configuration — copy to ~/.config/glideact/config.toml
+# API keys are read from the environment variables named below (or from the
+# OS keychain when set through the app's settings). Never put keys in this file.
+
+# ── Planner ("System 2"): any chat model with tool calling ─────────────────────
+[planner]
+provider = "anthropic"            # "anthropic" | "openai-compatible"
+model = "claude-sonnet-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+max_tokens = 2048
+
+# Examples:
+# OpenAI:      provider = "openai-compatible", model = "gpt-5.2",  api_key_env = "OPENAI_API_KEY"
+# OpenRouter:  provider = "openai-compatible", base_url = "https://openrouter.ai/api/v1", api_key_env = "OPENROUTER_API_KEY"
+# Groq:        provider = "openai-compatible", base_url = "https://api.groq.com/openai/v1", api_key_env = "GROQ_API_KEY"
+# Gemini:      provider = "openai-compatible", base_url = "https://generativelanguage.googleapis.com/v1beta/openai", api_key_env = "GEMINI_API_KEY"
+# Ollama:      provider = "openai-compatible", base_url = "http://localhost:11434/v1", model = "qwen3-vl", vision = true
+
+# ── Fast decisions ("System 1"): TypeSafe Jev ──────────────────────────────────
+[fast]
+enabled = true
+model = "jev-latest"
+base_url = "https://api.typesafe.ai"
+api_key_env = "TYPESAFE_API_KEY"
+fast_path_min_confidence = 0.85   # run single-step commands without the planner above this
+risk_threshold = 0.5              # ask before acting when P(irreversible) >= this
+completion_threshold = 0.9        # stop early when P(goal reached) >= this
+timeout_ms = 1500                 # fall back to the planner if Jev is slower than this
+
+# ── Voice ──────────────────────────────────────────────────────────────────────
+[voice]
+enabled = true
+vad_threshold = 0.015
+end_of_speech_ms = 600
+
+[voice.stt]                       # any OpenAI-compatible /audio/transcriptions endpoint
+base_url = "https://api.groq.com/openai/v1"
+model = "whisper-large-v3-turbo"
+api_key_env = "GROQ_API_KEY"
+language = ""                     # "fr", "en"... empty = auto-detect
+
+# ── Agent ──────────────────────────────────────────────────────────────────────
+[agent]
+max_steps = 40
+action_speed = "fast"             # "deliberate" | "balanced" | "fast"
+screenshots = "auto"              # "auto" | "always" | "never"
+max_screenshot_side = 1280
+max_observation_lines = 350
+settle_ms = 120
+custom_instructions = ""          # e.g. "Use Apple Mail for email."
+
+[safety]
+confirm_irreversible = true
+blocked_apps = ["Keychain Access", "1Password"]
+
+[ui]
+hotkey = "Alt+Space"
+push_to_talk = false

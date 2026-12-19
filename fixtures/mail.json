@@ -1,0 +1,17 @@
+{
+  "screen": { "width": 1512, "height": 982, "scale": 2 },
+  "app": { "name": "Mail", "bundle_id": "com.apple.mail", "pid": 812 },
+  "window_title": "New Message",
+  "cursor": { "x": 700, "y": 400 },
+  "elements": [
+    { "id": 0, "depth": 0, "role": "window", "name": "New Message", "frame": { "x": 300, "y": 120, "w": 900, "h": 700 } },
+    { "id": 1, "parent": 0, "depth": 1, "role": "toolbar", "frame": { "x": 300, "y": 120, "w": 900, "h": 52 } },
+    { "id": 2, "parent": 1, "depth": 2, "role": "button", "name": "Send", "frame": { "x": 330, "y": 132, "w": 32, "h": 28 } },
+    { "id": 3, "parent": 1, "depth": 2, "role": "button", "name": "Attach", "frame": { "x": 380, "y": 132, "w": 32, "h": 28 } },
+    { "id": 4, "parent": 1, "depth": 2, "role": "popupbutton", "name": "Format", "frame": { "x": 430, "y": 132, "w": 32, "h": 28 } },
+    { "id": 5, "parent": 0, "depth": 1, "role": "textfield", "name": "To:", "frame": { "x": 360, "y": 190, "w": 800, "h": 22 } },
+    { "id": 6, "parent": 0, "depth": 1, "role": "textfield", "name": "Cc:", "frame": { "x": 360, "y": 220, "w": 800, "h": 22 } },
+    { "id": 7, "parent": 0, "depth": 1, "role": "textfield", "name": "Subject:", "frame": { "x": 360, "y": 250, "w": 800, "h": 22 } },
+    { "id": 8, "parent": 0, "depth": 1, "role": "textarea", "name": "Message body", "value": "", "focused": true, "frame": { "x": 310, "y": 290, "w": 880, "h": 520 } }
+  ]
+}

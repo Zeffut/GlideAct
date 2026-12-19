@@ -1,0 +1,14 @@
+[package]
+name = "glide-models"
+description = "GlideAct planner providers: Anthropic Messages API and any OpenAI-compatible Chat Completions server, with streaming tool calls."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

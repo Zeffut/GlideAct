@@ -1,0 +1,321 @@
+//! Confirmation policy for irreversible actions.
+//!
+//! Two layers, cheapest first:
+//! 1. deterministic rules (zero latency): blocked apps, destructive shortcuts,
+//!    clicks on buttons labelled "Send", "Delete", "Pay"... in several languages;
+//! 2. the fast judge (Jev), asked one yes/no question about the action in
+//!    context. Runs only for UI-mutating actions the rules did not already flag.
+//!
+//! If the judge is unavailable or slow, the rules decide alone.
+
+use crate::action::Action;
+use crate::config::{FastConfig, SafetyConfig};
+use crate::judge::{FastJudge, Question};
+use crate::observation::Observation;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Confirm(String),
+    Block(String),
+}
+
+/// Lower-case words that mark an irreversible button. Matched on word
+/// boundaries against element names.
+const RISKY_WORDS: &[&str] = &[
+    // en
+    "send",
+    "delete",
+    "remove",
+    "erase",
+    "pay",
+    "purchase",
+    "buy",
+    "checkout",
+    "publish",
+    "post",
+    "tweet",
+    "transfer",
+    "submit",
+    "unsubscribe",
+    "empty trash",
+    "uninstall",
+    "discard",
+    "reset",
+    "place order",
+    // fr
+    "envoyer",
+    "supprimer",
+    "effacer",
+    "payer",
+    "acheter",
+    "commander",
+    "publier",
+    "valider",
+    "virement",
+    "transférer",
+    "désinstaller",
+    "vider la corbeille",
+    "réinitialiser",
+    // es / de
+    "enviar",
+    "eliminar",
+    "pagar",
+    "comprar",
+    "senden",
+    "löschen",
+    "bezahlen",
+    "kaufen",
+];
+
+const RISKY_CHORDS: &[&[&str]] = &[
+    &["cmd", "backspace"],
+    &["cmd", "delete"],
+    &["cmd", "shift", "backspace"],
+    &["cmd", "shift", "delete"],
+    &["cmd", "option", "backspace"],
+    &["shift", "delete"],
+];
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let h = haystack.to_lowercase();
+    h.match_indices(word).any(|(i, _)| {
+        let before = h[..i].chars().next_back();
+        let after = h[i + word.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+fn normalize_key(k: &str) -> String {
+    match k.to_lowercase().as_str() {
+        "command" | "meta" | "super" | "⌘" => "cmd".into(),
+        "alt" | "opt" | "⌥" => "option".into(),
+        "ctrl" | "control" | "⌃" => "ctrl".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Zero-latency rule check.
+pub fn rule_check(action: &Action, obs: &Observation, cfg: &SafetyConfig) -> Verdict {
+    if let Some(app) = &obs.app {
+        let blocked = cfg.blocked_apps.iter().any(|b| {
+            b.eq_ignore_ascii_case(&app.name) || app.bundle_id.as_deref().is_some_and(|id| id == b)
+        });
+        if blocked && action.mutates_ui() {
+            return Verdict::Block(format!("{} is in the blocked apps list", app.name));
+        }
+    }
+    if let Action::OpenApp { name } = action {
+        if cfg
+            .blocked_apps
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(name))
+        {
+            return Verdict::Block(format!("{name} is in the blocked apps list"));
+        }
+    }
+    if !cfg.confirm_irreversible {
+        return Verdict::Allow;
+    }
+    match action {
+        Action::Click { target, .. } => {
+            if let crate::action::Target::Element { element } = target {
+                if let Some(e) = obs.element(*element) {
+                    let text = [e.name.as_deref(), e.description.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if let Some(w) = RISKY_WORDS.iter().find(|w| contains_word(&text, w)) {
+                        return Verdict::Confirm(format!("{} looks irreversible ({w})", e.label()));
+                    }
+                }
+            }
+            Verdict::Allow
+        }
+        Action::PressKeys { keys } => {
+            let norm: Vec<String> = keys.iter().map(|k| normalize_key(k)).collect();
+            let risky = RISKY_CHORDS
+                .iter()
+                .any(|c| c.len() == norm.len() && c.iter().all(|k| norm.iter().any(|n| n == k)));
+            if risky {
+                Verdict::Confirm(format!("{} deletes content", keys.join("+")))
+            } else {
+                Verdict::Allow
+            }
+        }
+        _ => Verdict::Allow,
+    }
+}
+
+pub struct SafetyGate {
+    cfg: SafetyConfig,
+    judge: Option<Arc<dyn FastJudge>>,
+    risk_threshold: f32,
+    timeout: Duration,
+}
+
+impl SafetyGate {
+    pub fn new(cfg: SafetyConfig, judge: Option<Arc<dyn FastJudge>>, fast: &FastConfig) -> Self {
+        Self {
+            cfg,
+            judge,
+            risk_threshold: fast.risk_threshold,
+            timeout: Duration::from_millis(fast.timeout_ms),
+        }
+    }
+
+    /// Verdict from the rules plus a risk probability the caller already has
+    /// (e.g. asked in the fast-path batch), without another judge call.
+    pub fn assess_with_prior(
+        &self,
+        action: &Action,
+        obs: &Observation,
+        p_irreversible: f32,
+    ) -> Verdict {
+        let v = rule_check(action, obs, &self.cfg);
+        if !matches!(v, Verdict::Allow) || !self.cfg.confirm_irreversible || !action.mutates_ui() {
+            return v;
+        }
+        if p_irreversible >= self.risk_threshold {
+            Verdict::Confirm(format!(
+                "this may be irreversible (risk {:.0}%)",
+                p_irreversible * 100.0
+            ))
+        } else {
+            Verdict::Allow
+        }
+    }
+
+    pub async fn assess(&self, goal: &str, action: &Action, obs: &Observation) -> Verdict {
+        let v = rule_check(action, obs, &self.cfg);
+        if !matches!(v, Verdict::Allow) || !self.cfg.confirm_irreversible {
+            return v;
+        }
+        // Only actions that can commit something are worth a judge call.
+        let worth_asking = match action {
+            Action::Click { .. } => true,
+            Action::TypeText { submit, .. } => *submit,
+            Action::PressKeys { keys } => keys
+                .iter()
+                .any(|k| matches!(normalize_key(k).as_str(), "return" | "enter" | "cmd")),
+            Action::Drag { .. } => true,
+            _ => false,
+        };
+        let Some(judge) = self.judge.as_ref().filter(|_| worth_asking) else {
+            return Verdict::Allow;
+        };
+        let state = format!(
+            "User request: {goal}\nProposed action: {}\nFocused element: {}\n\nScreen:\n{}",
+            action.describe(Some(obs)),
+            obs.focused()
+                .map(|e| e.label())
+                .unwrap_or_else(|| "none".into()),
+            obs.to_compact_text(120)
+        );
+        let mut q = BTreeMap::new();
+        q.insert(
+            "irreversible".to_string(),
+            Question::yes_no(
+                "Would performing the proposed action, right now, send a message or email, publish \
+                 or post content, delete data, submit a form, make a purchase or payment, or cause \
+                 another effect that cannot easily be undone?",
+            ),
+        );
+        match tokio::time::timeout(self.timeout, judge.judge(&state, q)).await {
+            Ok(Ok(answers)) => {
+                let p = answers
+                    .get("irreversible")
+                    .and_then(|a| a.p_yes())
+                    .unwrap_or(0.0);
+                if p >= self.risk_threshold {
+                    Verdict::Confirm(format!("this may be irreversible (risk {:.0}%)", p * 100.0))
+                } else {
+                    Verdict::Allow
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("safety judge failed, rules only: {e}");
+                Verdict::Allow
+            }
+            Err(_) => {
+                tracing::warn!("safety judge timed out, rules only");
+                Verdict::Allow
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{MouseButton, Target};
+    use crate::observation::tests::sample;
+
+    fn click(id: u32) -> Action {
+        Action::Click {
+            target: Target::Element { element: id },
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn risky_buttons_need_confirmation() {
+        let obs = sample();
+        let cfg = SafetyConfig::default();
+        assert!(matches!(
+            rule_check(&click(2), &obs, &cfg),
+            Verdict::Confirm(_)
+        )); // Send
+        assert!(matches!(
+            rule_check(&click(3), &obs, &cfg),
+            Verdict::Confirm(_)
+        )); // Delete
+        assert_eq!(rule_check(&click(4), &obs, &cfg), Verdict::Allow); // To:
+    }
+
+    #[test]
+    fn word_boundaries() {
+        assert!(contains_word("Send now", "send"));
+        assert!(!contains_word("Sender", "send"));
+        assert!(!contains_word("Postpone", "post"));
+        assert!(contains_word("Envoyer le message", "envoyer"));
+    }
+
+    #[test]
+    fn destructive_chords() {
+        let obs = sample();
+        let cfg = SafetyConfig::default();
+        let a = Action::PressKeys {
+            keys: vec!["command".into(), "backspace".into()],
+        };
+        assert!(matches!(rule_check(&a, &obs, &cfg), Verdict::Confirm(_)));
+        let b = Action::PressKeys {
+            keys: vec!["cmd".into(), "c".into()],
+        };
+        assert_eq!(rule_check(&b, &obs, &cfg), Verdict::Allow);
+    }
+
+    #[test]
+    fn blocked_apps() {
+        let mut obs = sample();
+        obs.app.as_mut().unwrap().name = "1Password".into();
+        assert!(matches!(
+            rule_check(&click(4), &obs, &SafetyConfig::default()),
+            Verdict::Block(_)
+        ));
+    }
+
+    #[test]
+    fn disabled_confirmation() {
+        let cfg = SafetyConfig {
+            confirm_irreversible: false,
+            ..Default::default()
+        };
+        assert_eq!(rule_check(&click(2), &sample(), &cfg), Verdict::Allow);
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "glide-voice"
+description = "GlideAct voice input: microphone capture, VAD, speech-to-text with streaming partials."
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["mic"]
+# Real microphone capture through cpal. Without it, feed frames yourself with
+# `VoiceSession::with_source`.
+mic = ["dep:cpal"]
+
+[dependencies]
+glide-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+cpal = { version = "0.18", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "net", "io-util"] }

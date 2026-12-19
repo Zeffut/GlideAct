@@ -1,0 +1,19 @@
+[package]
+name = "glide-platform"
+description = "GlideAct OS integration: perception (accessibility tree + screenshots) and actuation (mouse/keyboard) backends."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["time", "rt"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+objc2 = "0.6"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

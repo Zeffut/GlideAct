@@ -1,0 +1,16 @@
+[package]
+name = "glide-jev"
+description = "Client for TypeSafe's Jev (System One) fast-decision model, implementing glide-core's FastJudge."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
