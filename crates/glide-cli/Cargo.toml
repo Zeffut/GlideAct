@@ -3,6 +3,8 @@ name = "glide-cli"
 description = "GlideAct command line: run tasks, inspect the screen, benchmark latency."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "glide"

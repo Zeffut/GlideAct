@@ -3,6 +3,8 @@ name = "glide-core"
 description = "GlideAct core: observation/action model, provider traits, agent loop, safety policy."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true

@@ -3,6 +3,8 @@ name = "glide-models"
 description = "GlideAct planner providers: Anthropic Messages API and any OpenAI-compatible Chat Completions server, with streaming tool calls."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 glide-core.workspace = true

@@ -60,7 +60,7 @@ Other optimizations:
 
 ## Installation (development)
 
-Requirements: Rust ≥ 1.85, Node ≥ 20, macOS 13+ to drive the screen.
+Requirements: Rust ≥ 1.88, Node ≥ 20, macOS 13+ to drive the screen.
 
 ```bash
 git clone https://github.com/zeffut/glideact && cd glideact

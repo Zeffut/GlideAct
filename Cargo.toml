@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 repository = "https://github.com/zeffut/glideact"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 glide-core = { path = "crates/glide-core" }
@@ -25,7 +25,6 @@ glide-voice = { path = "crates/glide-voice" }
 
 anyhow = "1"
 async-trait = "0.1"
-base64 = "0.22"
 bytes = "1"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2", "multipart"] }

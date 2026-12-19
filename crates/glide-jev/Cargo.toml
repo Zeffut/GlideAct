@@ -3,6 +3,8 @@ name = "glide-jev"
 description = "Client for TypeSafe's Jev (System One) fast-decision model, implementing glide-core's FastJudge."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 glide-core.workspace = true

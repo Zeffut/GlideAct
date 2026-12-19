@@ -3,6 +3,8 @@ name = "glideact-desktop"
 description = "GlideAct desktop app: overlay, global shortcut, voice, settings."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [lib]
 name = "glideact_desktop_lib"

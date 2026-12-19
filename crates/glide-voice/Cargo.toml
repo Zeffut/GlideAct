@@ -3,6 +3,8 @@ name = "glide-voice"
 description = "GlideAct voice input: microphone capture, VAD, speech-to-text with streaming partials."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [features]
 default = ["mic"]

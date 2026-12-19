@@ -104,7 +104,7 @@ impl Framer {
         if full == 0 {
             return;
         }
-        for chunk in self.pending[..full].chunks_exact(FRAME_LEN) {
+        for chunk in self.pending[..full].as_chunks::<FRAME_LEN>().0 {
             emit(chunk.to_vec());
         }
         self.pending.drain(..full);

@@ -3,6 +3,8 @@ name = "glide-platform"
 description = "GlideAct OS integration: perception (accessibility tree + screenshots) and actuation (mouse/keyboard) backends."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 glide-core.workspace = true
