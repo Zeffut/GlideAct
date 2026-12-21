@@ -1,4 +1,4 @@
-//! Pure DSP helpers: downmix, streaming linear resampler, 20 ms framer, RMS.
+//! Pure DSP helpers: downmix, streaming band-limited resampler, 20 ms framer, RMS.
 
 /// Sample rate of every frame handed to the VAD and the STT.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -34,54 +34,103 @@ pub fn downmix(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     }
 }
 
-/// Streaming linear-interpolation resampler. Good enough for speech going to
-/// an ASR model, and allocation-free per call apart from the output vector.
+/// Streaming band-limited resampler (windowed sinc). Before going down from
+/// 48 kHz, everything above the new Nyquist frequency is filtered out: kept, it
+/// would fold back over the voice as noise (aliasing) and blur the consonants
+/// Whisper relies on. Holds back about 1 ms of input to look ahead.
 #[derive(Debug, Clone)]
-pub struct LinearResampler {
+pub struct Resampler {
     /// Input samples per output sample.
     step: f64,
-    /// Read position in the virtual buffer `[last, input...]`.
+    /// The filter, sampled every 1/[`TABLE_STEPS`] input sample from `-half`.
+    table: Vec<f32>,
+    /// Half the kernel's width, in input samples.
+    half: usize,
+    /// Input not yet used up, preceded at first by `half` zeros.
+    buf: Vec<f32>,
+    /// Where the next output sample sits in `buf`.
     pos: f64,
-    last: f32,
-    primed: bool,
 }
 
-impl LinearResampler {
+/// Zero crossings of the filter on each side: sharper with more.
+const SINC_ZEROS: f64 = 16.0;
+/// Steps per input sample of the filter table.
+const TABLE_STEPS: usize = 64;
+
+impl Resampler {
     pub fn new(input_rate: u32, output_rate: u32) -> Self {
         assert!(
             input_rate > 0 && output_rate > 0,
             "sample rates must be > 0"
         );
+        let step = input_rate as f64 / output_rate as f64;
+        // A little under the new Nyquist frequency when going down.
+        let cutoff = if step > 1.0 { 0.45 / step } else { 0.5 };
+        let half = (SINC_ZEROS / (2.0 * cutoff)).ceil() as usize;
+        let points = 2 * half * TABLE_STEPS + 2;
+        let table = (0..points)
+            .map(|i| {
+                let t = i as f64 / TABLE_STEPS as f64 - half as f64;
+                kernel(t, cutoff, half as f64) as f32
+            })
+            .collect();
         Self {
-            step: input_rate as f64 / output_rate as f64,
-            pos: 0.0,
-            last: 0.0,
-            primed: false,
+            step,
+            table,
+            half,
+            buf: vec![0.0; half],
+            pos: half as f64,
         }
     }
 
     /// Resample `input`, appending to `out`. State carries across calls so
     /// chunk boundaries are seamless.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        let Some(&tail) = input.last() else { return };
-        if !self.primed {
-            self.primed = true;
-            self.last = input[0];
-            self.pos = 1.0; // first output sample is input[0]
+        if self.step == 1.0 {
+            out.extend_from_slice(input);
+            return;
         }
-        let n = input.len();
-        let at = |i: usize| if i == 0 { self.last } else { input[i - 1] };
-        out.reserve(((n as f64) / self.step) as usize + 1);
-        while self.pos < n as f64 {
-            let i = self.pos as usize;
-            let frac = (self.pos - i as f64) as f32;
-            let (a, b) = (at(i), at(i + 1));
-            out.push(a + (b - a) * frac);
+        self.buf.extend_from_slice(input);
+        let half = self.half as f64;
+        while self.pos + half < self.buf.len() as f64 {
+            let first = (self.pos - half).ceil().max(0.0) as usize;
+            let last = (self.pos + half).floor() as usize;
+            let (mut acc, mut weight) = (0.0f32, 0.0f32);
+            // Position of `first` in the table, then one input sample per tap.
+            let at = ((first as f64 - self.pos + half) * TABLE_STEPS as f64) as f32;
+            for (k, &x) in self.buf[first..=last].iter().enumerate() {
+                let p = at + (k * TABLE_STEPS) as f32;
+                let (i, fr) = (p as usize, p.fract());
+                let w = self.table[i] + (self.table[i + 1] - self.table[i]) * fr;
+                acc += w * x;
+                weight += w;
+            }
+            out.push(if weight.abs() > 1e-6 {
+                acc / weight
+            } else {
+                0.0
+            });
             self.pos += self.step;
         }
-        self.pos -= n as f64;
-        self.last = tail;
+        // Drop what no later output sample reaches.
+        let keep_from = ((self.pos - half).floor().max(0.0) as usize).min(self.buf.len());
+        self.buf.drain(..keep_from);
+        self.pos -= keep_from as f64;
     }
+}
+
+/// Low-pass sinc at `fc` (cycles per sample), Blackman window of half-width `half`.
+fn kernel(t: f64, fc: f64, half: f64) -> f64 {
+    use std::f64::consts::PI;
+    let x = 2.0 * fc * t;
+    let sinc = if x.abs() < 1e-12 {
+        1.0
+    } else {
+        (PI * x).sin() / (PI * x)
+    };
+    let r = (t / half + 1.0) / 2.0;
+    let window = 0.42 - 0.5 * (2.0 * PI * r).cos() + 0.08 * (4.0 * PI * r).cos();
+    sinc * window
 }
 
 /// Cuts a continuous sample stream into fixed [`FRAME_LEN`] frames.
@@ -144,14 +193,21 @@ mod tests {
     #[test]
     fn resampler_passthrough_is_identity() {
         let input: Vec<f32> = (0..1000).map(|i| i as f32).collect();
-        let mut r = LinearResampler::new(16_000, 16_000);
+        let mut r = Resampler::new(16_000, 16_000);
         let mut out = vec![];
         for chunk in input.chunks(37) {
             r.process(chunk, &mut out);
         }
-        // The very last sample is held back until more input arrives.
-        assert_eq!(out.len(), input.len() - 1);
-        assert_eq!(out[..], input[..input.len() - 1]);
+        assert_eq!(out, input);
+    }
+
+    fn resample(from: u32, to: u32, input: &[f32]) -> Vec<f32> {
+        let mut r = Resampler::new(from, to);
+        let mut out = vec![];
+        for chunk in input.chunks(480) {
+            r.process(chunk, &mut out);
+        }
+        out
     }
 
     #[test]
@@ -159,26 +215,39 @@ mod tests {
         let freq = 440.0f32;
         let sine = |t: f32| (2.0 * PI * freq * t).sin();
         let input: Vec<f32> = (0..48_000).map(|i| sine(i as f32 / 48_000.0)).collect();
-        let mut r = LinearResampler::new(48_000, 16_000);
-        let mut out = vec![];
-        for chunk in input.chunks(480) {
-            r.process(chunk, &mut out);
-        }
-        assert!((out.len() as i64 - 16_000).abs() <= 1, "len {}", out.len());
-        for (k, s) in out.iter().enumerate() {
+        let out = resample(48_000, 16_000, &input);
+        // About 1 ms is held back to look ahead.
+        assert!((16_000 - out.len() as i64) <= 20, "len {}", out.len());
+        // Away from the very start, where the input was silence.
+        for (k, s) in out.iter().enumerate().skip(20) {
             let expected = sine(k as f32 / 16_000.0);
             assert!((s - expected).abs() < 0.01, "sample {k}: {s} vs {expected}");
         }
     }
 
     #[test]
+    fn resampler_removes_what_would_fold_over_the_voice() {
+        // 12 kHz cannot exist at 16 kHz: kept, it would come back as 4 kHz.
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * PI * 12_000.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let out = resample(48_000, 16_000, &input);
+        assert!(rms(&out[100..]) < 0.005, "rms {}", rms(&out[100..]));
+        // While the voice band goes through.
+        let voice: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * PI * 3_000.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        let out = resample(48_000, 16_000, &voice);
+        assert!((rms(&out[100..]) - 0.5 / 2f32.sqrt()).abs() < 0.01);
+    }
+
+    #[test]
     fn resampler_44100_to_16k_length() {
-        let mut r = LinearResampler::new(44_100, 16_000);
-        let mut out = vec![];
-        for _ in 0..100 {
-            r.process(&[0.0; 441], &mut out);
-        }
-        assert!((out.len() as i64 - 16_000).abs() <= 1, "len {}", out.len());
+        let out = resample(44_100, 16_000, &[0.0; 44_100]);
+        assert!((16_000 - out.len() as i64) <= 20, "len {}", out.len());
+        // And up from a low-rate microphone.
+        let out = resample(8_000, 16_000, &[0.0; 8_000]);
+        assert!((16_000 - out.len() as i64) <= 40, "len {}", out.len());
     }
 
     #[test]

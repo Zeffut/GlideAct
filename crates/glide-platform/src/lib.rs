@@ -39,6 +39,18 @@ pub fn native() -> glide_core::Result<Platform> {
     ))
 }
 
+/// Register how the caller's own floating window gets out of the way of a click.
+///
+/// Called with the points about to be pressed: make the window let clicks
+/// through if it covers one of them, and return whether it did. Called with no
+/// point once done: take clicks again.
+pub fn on_step_aside(f: impl Fn(&[glide_core::Point]) -> bool + Send + Sync + 'static) {
+    #[cfg(target_os = "macos")]
+    macos::input::on_step_aside(Box::new(f));
+    #[cfg(not(target_os = "macos"))]
+    let _ = f;
+}
+
 /// Process id of the frontmost application, if known.
 pub fn frontmost_app_pid() -> Option<i32> {
     #[cfg(target_os = "macos")]
@@ -48,6 +60,19 @@ pub fn frontmost_app_pid() -> Option<i32> {
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// Names of the user's apps, the most likely to be mentioned first: those
+/// open, then those installed.
+pub fn app_names() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::app::app_names()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![]
     }
 }
 

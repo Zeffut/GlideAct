@@ -96,6 +96,17 @@ impl Vad {
         self.in_speech
     }
 
+    /// How long a silence ends the utterance from now on: longer while the
+    /// sentence sounds unfinished.
+    pub fn set_end_ms(&mut self, ms: u64) {
+        self.end_frames = frames_for_ms(ms).max(1);
+    }
+
+    /// Silent frames in a row at the end of the current utterance.
+    pub fn silent_frames(&self) -> usize {
+        self.below_run
+    }
+
     /// Forget any state (e.g. after push-to-talk took over).
     pub fn reset(&mut self) {
         self.history.clear();

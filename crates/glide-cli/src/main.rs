@@ -16,12 +16,13 @@ use clap::{Parser, Subcommand};
 use futures::StreamExt;
 use glide_core::action::Action;
 use glide_core::agent::{fastpath, Agent};
-use glide_core::config::Config;
+use glide_core::config::{Config, SttEngine};
 use glide_core::events::{AgentEvent, UserCommand};
 use glide_core::judge::FastJudge;
 use glide_core::model::{ChatMessage, ModelEvent, ModelRequest};
 use glide_core::observation::{Observation, ObserveOptions};
 use glide_core::platform::{ActionSpeed, Actuator, Perception};
+use glide_core::preferences::PreferenceStore;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,6 +83,12 @@ enum Cmd {
         runs: usize,
         #[arg(long)]
         observation: Option<PathBuf>,
+    },
+    /// Show what was learned from your corrections, or delete a rule.
+    Preferences {
+        /// Number of the rule to delete, as listed.
+        #[arg(long)]
+        forget: Option<usize>,
     },
     /// Check permissions, API keys and connectivity.
     Doctor,
@@ -171,9 +178,34 @@ async fn main() -> Result<()> {
         } => observe(*json, screenshot, *max_lines).await,
         Cmd::Decide { task, observation } => decide(cfg, task, observation).await,
         Cmd::Bench { runs, observation } => bench(cfg, *runs, observation).await,
+        Cmd::Preferences { forget } => preferences(*forget),
         Cmd::Doctor => doctor(cfg).await,
         Cmd::Init { force } => init(&cli, *force),
     }
+}
+
+fn preferences(forget: Option<usize>) -> Result<()> {
+    let store = PreferenceStore::beside_config().context("no home directory")?;
+    let all = store.load()?;
+    if let Some(n) = forget {
+        let p = n.checked_sub(1).and_then(|i| all.get(i));
+        let p = p.with_context(|| format!("no rule number {n}"))?;
+        store.forget(&p.rule)?;
+        println!("forgotten: {}", p.rule);
+        return Ok(());
+    }
+    if all.is_empty() {
+        println!("nothing learned yet ({})", store.path().display());
+    }
+    for (i, p) in all.iter().enumerate() {
+        let state = if p.learned {
+            "followed"
+        } else {
+            "corrected once"
+        };
+        println!("{}. {}  ({state})", i + 1, p.rule);
+    }
+    Ok(())
 }
 
 async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBuf>) -> Result<()> {
@@ -195,13 +227,11 @@ async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBu
             "off"
         }
     );
-    let agent = Arc::new(Agent::new(
-        planner,
-        judge,
-        perception,
-        actuator,
-        Arc::new(cfg),
-    ));
+    // A dry run leaves no trace.
+    let store = PreferenceStore::beside_config().filter(|_| !dry_run);
+    let agent = Arc::new(
+        Agent::new(planner, judge, perception, actuator, Arc::new(cfg)).with_preferences(store),
+    );
     agent.warm_up();
     let mut task = agent.start(task);
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -248,6 +278,17 @@ async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBu
                 let line = stdin.next_line().await?.unwrap_or_default();
                 task.send(UserCommand::Answer { text: line });
             }
+            AgentEvent::PreferenceLearned { rule } => eprintln!("★ preference saved: {rule}"),
+            // No screen to draw on here: say where it is.
+            AgentEvent::PointOut { mark } => eprintln!(
+                "◎ {:?} at ({:.0},{:.0} {:.0}x{:.0}){}",
+                mark.shape,
+                mark.x,
+                mark.y,
+                mark.width,
+                mark.height,
+                mark.label.map(|l| format!(": {l}")).unwrap_or_default()
+            ),
             AgentEvent::Paused { reason } => eprintln!("⏸ {reason}"),
             AgentEvent::Resumed => eprintln!("▶ resumed"),
             AgentEvent::Metrics { metrics: m } => tracing::info!(
@@ -263,6 +304,7 @@ async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBu
                 summary,
                 steps,
                 elapsed_ms,
+                ..
             } => {
                 eprintln!("✓ {steps} step(s), {elapsed_ms} ms");
                 println!("{summary}");
@@ -433,7 +475,12 @@ async fn doctor(cfg: Config) -> Result<()> {
         ok(std::env::var(&cfg.fast.api_key_env).is_ok()),
         cfg.fast.api_key_env
     );
-    if let Some((env, set)) = key(&cfg.voice.stt.api_key_env) {
+    if cfg.voice.stt.engine == SttEngine::Local {
+        if let Some(model) = cfg.voice.stt.model_file() {
+            println!("{} speech model {}", ok(model.is_file()), model.display());
+        }
+    }
+    if let Some((env, set)) = key(&cfg.voice.stt.key_name().map(String::from)) {
         println!("{} speech-to-text key ({env})", ok(set));
     }
     match glide_models::build_model(&cfg.planner) {

@@ -1,7 +1,7 @@
 // Mirrors glide_core::events (serde tag = "type", snake_case).
 
 export type Route = "fast_path" | "planner";
-export type Phase = "observing" | "deciding" | "thinking" | "acting";
+export type Phase = "observing" | "deciding" | "thinking" | "acting" | "listening";
 
 export interface StepMetrics {
   step: number;
@@ -13,6 +13,22 @@ export interface StepMetrics {
   actions: number;
 }
 
+export type MarkShape = "circle" | "arrow" | "marker" | "box";
+
+/** Drawn over the screen; the rectangle is in screen points. */
+export type Mark = {
+  shape: MarkShape;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  label?: string;
+  seconds: number;
+};
+
+/** A mark placed in the marks window. */
+export type ShownMark = Mark & { id: number };
+
 export type AgentEvent =
   | { type: "started"; goal: string }
   | { type: "phase"; phase: Phase }
@@ -23,6 +39,8 @@ export type AgentEvent =
   | { type: "paused"; reason: string }
   | { type: "resumed" }
   | { type: "question"; question: string }
+  | { type: "point_out"; mark: Mark }
+  | { type: "preference_learned"; rule: string }
   | { type: "metrics"; metrics: StepMetrics }
   | { type: "finished"; summary: string; steps: number; elapsed_ms: number }
   | { type: "failed"; error: string }
@@ -31,6 +49,7 @@ export type AgentEvent =
 export type UserCommand =
   | { type: "confirm"; request_id: number; approved: boolean }
   | { type: "redirect"; text: string }
+  | { type: "speech"; text: string; done: boolean }
   | { type: "answer"; text: string }
   | { type: "pause" }
   | { type: "resume" }
@@ -44,6 +63,12 @@ export type VoiceEvent =
   | { type: "error"; message: string }
   | { type: "stopped" };
 
+export interface Preference {
+  rule: string;
+  corrections: number;
+  learned: boolean;
+}
+
 export interface Permissions {
   accessibility: boolean;
   screen_recording: boolean;
@@ -56,6 +81,7 @@ export interface ProviderConfig {
   base_url?: string | null;
   api_key_env?: string | null;
   vision?: boolean | null;
+  effort?: string | null;
   max_tokens: number;
 }
 
@@ -70,10 +96,11 @@ export interface Config {
     risk_threshold: number;
     completion_threshold: number;
     timeout_ms: number;
+    speculate: boolean;
   };
   voice: {
     enabled: boolean;
-    stt: { base_url: string; model: string; api_key_env?: string | null; language: string };
+    stt: { engine: "local" | "api"; model_path: string; base_url: string; model: string; api_key_env?: string | null; language: string };
     vad_threshold: number;
     end_of_speech_ms: number;
   };
@@ -89,3 +116,6 @@ export interface Config {
   safety: { confirm_irreversible: boolean; blocked_apps: string[] };
   ui: { hotkey: string; push_to_talk: boolean };
 }
+
+/** Names of the API keys still to be entered. */
+export type MissingKeys = { planner: string | null; voice: string | null };

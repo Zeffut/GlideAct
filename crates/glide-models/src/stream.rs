@@ -10,6 +10,7 @@ use futures::stream::{BoxStream, StreamExt};
 use glide_core::model::ModelEvent;
 use glide_core::{Error, Result};
 use std::collections::VecDeque;
+use std::time::Duration;
 
 pub(crate) trait Mapper: Send + 'static {
     /// Handle one SSE event.
@@ -106,7 +107,7 @@ pub(crate) fn drive<M: Mapper>(
                 Some(Ok(chunk)) => st.pending.extend(st.pump.feed(&chunk)),
                 Some(Err(e)) => st
                     .pending
-                    .push_back(Err(Error::Model(format!("stream interrupted: {e}")))),
+                    .push_back(Err(Error::Connection(format!("stream interrupted: {e}")))),
                 None => {
                     st.pending.extend(st.pump.end());
                     st.finished = true;
@@ -120,9 +121,24 @@ pub(crate) fn drive<M: Mapper>(
 /// Turn a non-2xx response into an error carrying (a truncated) body.
 pub(crate) async fn error_for_status(provider: &str, resp: reqwest::Response) -> Error {
     let status = resp.status();
+    let wait = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.trim().parse::<f64>().ok())
+        .and_then(|s| Duration::try_from_secs_f64(s).ok());
     let body = resp.text().await.unwrap_or_default();
     let body: String = body.chars().take(2000).collect();
-    Error::Model(format!("{provider} HTTP {status}: {body}"))
+    let text = format!("{provider} HTTP {status}: {body}");
+    if status.as_u16() == 429 {
+        let message = text;
+        return Error::RateLimited { message, wait };
+    }
+    // Failing on their side, as opposed to a bad request or key.
+    if status.is_server_error() {
+        Error::Connection(text)
+    } else {
+        Error::Model(text)
+    }
 }
 
 /// Parse tool-call arguments. Empty → `{}`. Invalid JSON is passed through as a
@@ -144,4 +160,35 @@ pub(crate) fn run_fixture<M: Mapper>(mapper: M, chunks: &[&str]) -> Vec<Result<M
     }
     out.extend(pump.end());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    async fn answer(head: &'static str) -> Error {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            let _ = c.read(&mut [0; 2048]);
+            let _ = write!(c, "HTTP/1.1 {head}\r\ncontent-length: 4\r\n\r\nbody");
+        });
+        error_for_status("p", reqwest::get(url).await.unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn tells_limits_outages_and_mistakes_apart() {
+        let e = answer("429 Too Many Requests\r\nretry-after: 7.5").await;
+        let Error::RateLimited { message, wait } = e else {
+            panic!("{e:?}");
+        };
+        assert!(message.contains("body"));
+        assert_eq!(wait, Some(Duration::from_millis(7500)));
+        let e = answer("429 Too Many Requests").await;
+        assert!(matches!(e, Error::RateLimited { wait: None, .. }));
+        assert!(matches!(answer("503 Down").await, Error::Connection(_)));
+        assert!(matches!(answer("401 No").await, Error::Model(_)));
+    }
 }

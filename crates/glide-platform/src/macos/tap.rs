@@ -10,7 +10,7 @@ use core_foundation::base::TCFType;
 use core_foundation::mach_port::{CFMachPort, CFMachPortRef};
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -18,6 +18,8 @@ use std::time::Duration;
 pub const MARKER: i64 = 0x474C_4944;
 
 static HUMAN_INPUT: AtomicBool = AtomicBool::new(false);
+/// Events recognised as ours, to check that the marker survives the trip.
+static OWN_EVENTS: AtomicU64 = AtomicU64::new(0);
 static TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OUR_PID: AtomicI64 = AtomicI64::new(0);
 static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -62,6 +64,8 @@ unsafe extern "C" fn on_event(
     let source_pid = CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
     if user_data != MARKER && source_pid != OUR_PID.load(Ordering::Relaxed) {
         HUMAN_INPUT.store(true, Ordering::Release);
+    } else {
+        OWN_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
     event
 }
@@ -116,7 +120,17 @@ pub fn ensure_installed() -> bool {
     })
 }
 
+/// Whether real input is waiting to be noticed (does not clear the flag).
+pub fn human_input_pending() -> bool {
+    HUMAN_INPUT.load(Ordering::Acquire)
+}
+
 /// Whether real input arrived since the last call (clears the flag).
 pub fn take_human_input() -> bool {
     HUMAN_INPUT.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+pub fn own_events() -> u64 {
+    OWN_EVENTS.load(Ordering::Relaxed)
 }

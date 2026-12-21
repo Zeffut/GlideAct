@@ -38,8 +38,10 @@ pub type AXValueRef = CFTypeRef;
 pub type AXError = i32;
 
 pub const kAXErrorSuccess: AXError = 0;
+pub const kAXErrorCannotComplete: AXError = -25204;
 pub const kAXValueTypeCGPoint: u32 = 1;
 pub const kAXValueTypeCGSize: u32 = 2;
+pub const kAXValueTypeCFRange: u32 = 4;
 pub const kAXValueTypeAXError: u32 = 5;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -64,7 +66,14 @@ extern "C" {
     ) -> AXError;
     pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_seconds: f32)
         -> AXError;
+    pub fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        settable: *mut Boolean,
+    ) -> AXError;
+    pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
+    pub fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
     pub fn AXValueGetTypeID() -> CFTypeID;
     pub fn AXValueGetType(value: AXValueRef) -> u32;
     pub fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> Boolean;
@@ -192,9 +201,16 @@ extern "C" {
     pub fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
     pub fn CGImageRelease(image: CGImageRef);
 
+    pub fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    pub fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
 }
+
+pub const kCGWindowListOptionOnScreenOnly: u32 = 1 << 0;
+pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
+pub const kCGNullWindowID: u32 = 0;
 
 /// Owned CoreFoundation-compatible reference released with `CFRelease` on drop
 /// (CGEvent, CGEventSource, AXUIElement are all CF types).

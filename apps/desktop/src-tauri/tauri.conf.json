@@ -17,8 +17,8 @@
         "label": "overlay",
         "url": "index.html",
         "title": "GlideAct",
-        "width": 640,
-        "height": 320,
+        "width": 200,
+        "height": 110,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -32,7 +32,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {

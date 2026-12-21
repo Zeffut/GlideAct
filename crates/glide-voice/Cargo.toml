@@ -23,5 +23,9 @@ tokio.workspace = true
 tracing.workspace = true
 cpal = { version = "0.18", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+sys-locale = "0.3"
+whisper-rs = { version = "0.16", features = ["metal"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "net", "io-util"] }

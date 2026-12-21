@@ -70,12 +70,22 @@ pub enum Action {
     Drag { from: Target, to: Target },
     /// Launch or focus an application by name.
     OpenApp { name: String },
+    /// Run a command of the frontmost app's menu bar, e.g. `["File", "Export…"]`,
+    /// without the pointer.
+    SelectMenu { path: Vec<String> },
+    /// Bring another window of the frontmost app to the front, by title.
+    FocusWindow { title: String },
     /// Open a URL in the default browser.
     OpenUrl { url: String },
     /// Wait for the UI to settle.
     Wait { ms: u64 },
-    /// The task is complete.
-    Done { summary: String },
+    /// The task is complete. `hang_up`: the user is finished with the agent
+    /// altogether, so it stops listening.
+    Done {
+        summary: String,
+        #[serde(default)]
+        hang_up: bool,
+    },
     /// The agent needs information from the user to continue.
     AskUser { question: String },
 }
@@ -144,9 +154,11 @@ impl Action {
             },
             Action::Drag { from, to } => format!("drag {} → {}", t(from), t(to)),
             Action::OpenApp { name } => format!("open app {name}"),
+            Action::SelectMenu { path } => format!("menu {}", path.join(" > ")),
+            Action::FocusWindow { title } => format!("focus window \"{title}\""),
             Action::OpenUrl { url } => format!("open {url}"),
             Action::Wait { ms } => format!("wait {ms}ms"),
-            Action::Done { summary } => format!("done: {summary}"),
+            Action::Done { summary, .. } => format!("done: {summary}"),
             Action::AskUser { question } => format!("ask: {question}"),
         }
     }

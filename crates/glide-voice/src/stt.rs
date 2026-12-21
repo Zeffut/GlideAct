@@ -3,11 +3,8 @@
 //! [`SpeechToText`] is the pluggable interface (`Arc<dyn SpeechToText>`).
 //! [`OpenAiCompatibleStt`] talks to any OpenAI-compatible
 //! `/audio/transcriptions` endpoint: Groq (default, fastest hosted Whisper),
-//! OpenAI, a local `whisper.cpp` server, etc.
-//!
-//! A fully local backend (whisper.cpp linked in-process) can be added later
-//! behind a cargo feature by implementing [`SpeechToText`]; nothing else in
-//! the session needs to change.
+//! OpenAI, a local `whisper.cpp` server, etc. `LocalWhisper` runs in-process
+//! (macOS).
 
 use async_trait::async_trait;
 use glide_core::config::SttConfig;
@@ -19,12 +16,18 @@ pub trait SpeechToText: Send + Sync {
     /// Transcribe a WAV file. `language` is a BCP-47 hint (`None` = auto/default).
     async fn transcribe(&self, wav: Vec<u8>, language: Option<&str>) -> Result<String>;
 
+    /// Transcribe an utterance that is still going on, only to show it: may
+    /// trade accuracy for speed.
+    async fn transcribe_partial(&self, wav: Vec<u8>, language: Option<&str>) -> Result<String> {
+        self.transcribe(wav, language).await
+    }
+
     /// Open the connection ahead of time so the first transcription does not
     /// pay for DNS + TCP + TLS. Best effort.
     async fn warm_up(&self) {}
 }
 
-fn stt_error(msg: impl std::fmt::Display) -> Error {
+pub(crate) fn stt_error(msg: impl std::fmt::Display) -> Error {
     Error::Other(anyhow::anyhow!("speech-to-text: {msg}"))
 }
 
@@ -219,7 +222,64 @@ pub fn clean_transcript(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(text.to_string())
+    if one_word_over_and_over(&n) || foreign_scrap(text) {
+        return None;
+    }
+    Some(without_repeats(text))
+}
+
+/// "Cough, cough, cough, cough", "ha ha ha ha": Whisper on a cough or a
+/// laugh. Nobody gives an order by saying one word four times.
+fn one_word_over_and_over(normalised: &str) -> bool {
+    let words: Vec<String> = normalised
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| c.is_alphanumeric()).collect())
+        .filter(|w: &String| !w.is_empty())
+        .collect();
+    words.len() >= 4 && words.iter().all(|w| *w == words[0])
+}
+
+/// A character or two in a script the user does not speak ("喂?" on a noise).
+/// Latin, Greek and Cyrillic words are left alone, and so is a longer text.
+fn foreign_scrap(text: &str) -> bool {
+    let letters: Vec<char> = text.chars().filter(|c| c.is_alphabetic()).collect();
+    letters.len() <= 3 && letters.iter().all(|c| (*c as u32) > 0x052F)
+}
+
+/// Whisper sometimes says a short sentence twice ("Ouvre la calculatrice.
+/// Ouvre la calculatrice."), mostly on short clips: keep it once.
+fn without_repeats(text: &str) -> String {
+    // Sentences, each with its closing punctuation.
+    let mut sentences: Vec<&str> = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if matches!(c, '.' | '!' | '?' | '…') {
+            let end = i + c.len_utf8();
+            sentences.push(text[start..end].trim());
+            start = end;
+        }
+    }
+    let rest = text[start..].trim();
+    if !rest.is_empty() {
+        sentences.push(rest);
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for s in sentences {
+        if kept.last().is_none_or(|k| normalise(k) != normalise(s)) {
+            kept.push(s);
+        }
+    }
+    let joined = kept.join(" ");
+    // The same words twice without punctuation between them.
+    let words: Vec<&str> = joined.split_whitespace().collect();
+    let half = words.len() / 2;
+    if words.len().is_multiple_of(2)
+        && half >= 2
+        && normalise(&words[..half].join(" ")) == normalise(&words[half..].join(" "))
+    {
+        return words[half..].join(" ");
+    }
+    joined
 }
 
 #[cfg(test)]
@@ -240,6 +300,9 @@ mod tests {
             "♪ ♪",
             "...",
             "Bye.",
+            "Cough, Cough, Cough, Cough, Cough, Cough",
+            "Ha, ha, ha, ha, ha, ha, ha, ha",
+            "喂?",
         ] {
             assert_eq!(clean_transcript(s), None, "{s:?} should be dropped");
         }
@@ -260,6 +323,26 @@ mod tests {
             Some("Merci, ferme l’onglet".into())
         );
         assert_eq!(clean_transcript("Scroll down"), Some("Scroll down".into()));
+    }
+
+    #[test]
+    fn a_sentence_said_twice_is_kept_once() {
+        let once = |s: &str| clean_transcript(s).unwrap();
+        assert_eq!(
+            once("Ouvre la calculatrice. Ouvre la calculatrice."),
+            "Ouvre la calculatrice."
+        );
+        assert_eq!(
+            once("ouvre la calculatrice ouvre la calculatrice"),
+            "ouvre la calculatrice"
+        );
+        // Repeated on purpose, or only partly: left alone.
+        assert_eq!(once("Non. Non. Pas ça."), "Non. Pas ça.");
+        assert_eq!(once("tape bonjour bonjour"), "tape bonjour bonjour");
+        assert_eq!(
+            once("Ouvre Safari. Puis ouvre Notes."),
+            "Ouvre Safari. Puis ouvre Notes."
+        );
     }
 
     /// Minimal one-shot HTTP/1.1 server returning `body` and capturing the request.

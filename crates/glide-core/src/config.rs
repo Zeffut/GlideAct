@@ -42,6 +42,10 @@ pub struct ProviderConfig {
     /// Override vision support detection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
+    /// How much Claude thinks before acting: `low`, `medium`, `high`...
+    /// Empty = `low`, the fastest. Only used by the Anthropic provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
 }
@@ -67,6 +71,7 @@ impl Default for ProviderConfig {
             base_url: None,
             api_key_env: Some("ANTHROPIC_API_KEY".into()),
             vision: None,
+            effort: None,
             max_tokens: default_max_tokens(),
         }
     }
@@ -88,6 +93,9 @@ pub struct FastConfig {
     pub completion_threshold: f32,
     /// Hard timeout for one judge round-trip; on timeout the agent falls back to the planner.
     pub timeout_ms: u64,
+    /// Ask the planner while Jev decides instead of after it. Saves Jev's delay
+    /// whenever the planner is needed; costs an unused planner request when not.
+    pub speculate: bool,
 }
 
 impl Default for FastConfig {
@@ -101,6 +109,7 @@ impl Default for FastConfig {
             risk_threshold: 0.5,
             completion_threshold: 0.9,
             timeout_ms: 1500,
+            speculate: true,
         }
     }
 }
@@ -128,9 +137,26 @@ impl Default for VoiceConfig {
     }
 }
 
+/// Where speech is turned into text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SttEngine {
+    /// On this Mac: private, no key.
+    #[default]
+    Local,
+    /// The endpoint at `base_url`.
+    Api,
+}
+
+/// Speech model used by `SttEngine::Local`.
+pub const LOCAL_STT_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SttConfig {
+    pub engine: SttEngine,
+    /// Model file for the local engine (whisper.cpp format). Empty = the default one.
+    pub model_path: String,
     pub base_url: String,
     pub model: String,
     pub api_key_env: Option<String>,
@@ -138,11 +164,39 @@ pub struct SttConfig {
     pub language: String,
 }
 
+impl SttConfig {
+    /// File of the local model, whether it exists or not.
+    pub fn model_file(&self) -> Option<PathBuf> {
+        let home = || std::env::var_os("HOME").map(PathBuf::from);
+        match self.model_path.trim() {
+            "" => Some(
+                home()?
+                    .join("Library/Application Support/GlideAct/models")
+                    .join(LOCAL_STT_MODEL),
+            ),
+            path => match path.strip_prefix("~/") {
+                Some(rest) => Some(home()?.join(rest)),
+                None => Some(path.into()),
+            },
+        }
+    }
+
+    /// Name of the API key in use, if any.
+    pub fn key_name(&self) -> Option<&str> {
+        match self.engine {
+            SttEngine::Local => None,
+            SttEngine::Api => self.api_key_env.as_deref(),
+        }
+    }
+}
+
 impl Default for SttConfig {
     fn default() -> Self {
         // Groq's hosted Whisper is the fastest widely available option; any
         // OpenAI-compatible endpoint (OpenAI, local whisper.cpp server, ...) works.
         Self {
+            engine: SttEngine::default(),
+            model_path: String::new(),
             base_url: "https://api.groq.com/openai/v1".into(),
             model: "whisper-large-v3-turbo".into(),
             api_key_env: Some("GROQ_API_KEY".into()),
@@ -203,7 +257,16 @@ impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
             confirm_irreversible: true,
-            blocked_apps: vec!["Keychain Access".into(), "1Password".into()],
+            // Names depend on the language of the Mac, bundle ids do not.
+            blocked_apps: [
+                "Keychain Access",
+                "com.apple.keychainaccess",
+                "com.apple.Passwords",
+                "1Password",
+                "com.1password.1password",
+            ]
+            .map(String::from)
+            .into(),
         }
     }
 }
@@ -220,7 +283,8 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+Space".into(),
+            // Alt+Space is what Claude, ChatGPT, Grok… already use.
+            hotkey: "Alt+Shift+Space".into(),
             push_to_talk: false,
         }
     }

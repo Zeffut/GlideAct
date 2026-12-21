@@ -3,16 +3,20 @@
 use super::capture::cursor_position;
 use super::ffi::*;
 use super::tap;
-use crate::keys::{chunk_text, parse_chord, Chord, TextPiece, KEY_RETURN};
+use super::{app, ax, layout};
+use crate::keys::{
+    chunk_text, implicit_flags, parse_chord, Chord, TextPiece, KEY_RETURN, MAX_UNITS_PER_EVENT,
+};
 use crate::pace::{interpolate, pace, scroll_events, Pace};
 use async_trait::async_trait;
 use glide_core::action::{Action, MouseButton};
 use glide_core::observation::{Observation, Point};
 use glide_core::platform::{ActionSpeed, Actuator};
 use glide_core::{Error, Result};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// An action with every target resolved to a screen point, ready to run on a
 /// blocking thread.
@@ -23,6 +27,7 @@ enum Op {
         count: u8,
     },
     Type {
+        pid: Option<i32>,
         focus: Option<Point>,
         text: String,
         submit: bool,
@@ -39,6 +44,50 @@ enum Op {
     },
 }
 
+impl Op {
+    /// Where the pointer is going to press or scroll.
+    fn points(&self) -> Vec<Point> {
+        match self {
+            Op::Click { at, .. } => vec![*at],
+            Op::Type { focus, .. } => focus.iter().copied().collect(),
+            Op::Scroll { at, .. } => at.iter().copied().collect(),
+            Op::Drag { from, to } => vec![*from, *to],
+            Op::Keys(_) => vec![],
+        }
+    }
+}
+
+type StepAside = Box<dyn Fn(&[Point]) -> bool + Send + Sync>;
+static STEP_ASIDE: OnceLock<StepAside> = OnceLock::new();
+
+pub fn on_step_aside(f: StepAside) {
+    let _ = STEP_ASIDE.set(f);
+}
+
+/// Keeps our own floating window out of the pointer's way until dropped.
+struct Aside;
+
+impl Aside {
+    fn step(points: &[Point]) -> Option<Self> {
+        let moved = !points.is_empty() && STEP_ASIDE.get().is_some_and(|f| f(points));
+        moved.then(|| {
+            // The window server applies it a moment later.
+            sleep(Duration::from_millis(30));
+            Aside
+        })
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        // The last event has to reach the app underneath first.
+        sleep(Duration::from_millis(30));
+        if let Some(f) = STEP_ASIDE.get() {
+            f(&[]);
+        }
+    }
+}
+
 pub struct MacActuator {
     /// Where we last left the pointer (fallback takeover detection).
     last_pointer: Mutex<Option<Point>>,
@@ -52,16 +101,37 @@ impl MacActuator {
     }
 }
 
+/// Least pause after each press and release that carries text. TextEdit still
+/// loses a 20-character chunk now and then (1 text of 1140 characters in 25),
+/// at the same place each time, so long texts are inserted or checked instead.
+const TEXT_GAP: Duration = Duration::from_millis(4);
+
+/// Longest text typed one character at a time, at about 8 ms each.
+const MAX_KEYED_CHARS: usize = 60;
+
+/// Longest wait for a part of a long text to show up in its field.
+const ECHO_PATIENCE: Duration = Duration::from_millis(80);
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Event source + pacing for one action. Created per action: CGEventSource is
 /// cheap and this keeps the actuator `Send + Sync` without shared raw pointers.
 struct Poster {
+    /// Set when the action must stop: the task was cancelled.
+    cancelled: Arc<AtomicBool>,
     source: Owned,
     pace: Pace,
     last: Option<Point>,
 }
 
 impl Poster {
-    fn new(speed: ActionSpeed) -> Result<Self> {
+    fn new(speed: ActionSpeed, cancelled: Arc<AtomicBool>) -> Result<Self> {
         // SAFETY: returns a +1 source or null.
         let source =
             unsafe { Owned::from_create(CGEventSourceCreate(kCGEventSourceStatePrivate) as _) }
@@ -73,10 +143,25 @@ impl Poster {
             CGEventSourceSetLocalEventsSuppressionInterval(source.as_mut_ptr(), 0.0);
         }
         Ok(Self {
+            cancelled,
             source,
             pace: pace(speed),
             last: None,
         })
+    }
+
+    /// Checked between the steps of long actions, only where no key or button
+    /// is held down.
+    fn check_stop(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if tap::human_input_pending() {
+            return Err(Error::Platform(
+                "interrupted: the user took control, only part of this was done".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Tag and post an owned event.
@@ -154,7 +239,7 @@ impl Poster {
         // SAFETY: valid source; returns +1 or null (checked in post).
         let ev = unsafe { CGEventCreateKeyboardEvent(self.source.as_mut_ptr(), keycode, down) };
         if !ev.is_null() {
-            unsafe { CGEventSetFlags(ev, flags) };
+            unsafe { CGEventSetFlags(ev, flags | implicit_flags(keycode)) };
         }
         self.post(ev)
     }
@@ -168,14 +253,34 @@ impl Poster {
     }
 
     fn chord(&mut self, chord: &Chord) -> Result<()> {
+        // Resolve every key before pressing anything, so that a failure cannot
+        // leave a modifier held down.
+        let layout = if chord.keys.iter().any(|k| k.ch.is_some()) {
+            layout::current()
+        } else {
+            Default::default()
+        };
+        let strokes = chord
+            .keys
+            .iter()
+            .map(|k| {
+                k.resolve(chord.flags(), |c| layout.get(&c).copied())
+                    .ok_or_else(|| {
+                        Error::Platform(format!(
+                            "the current keyboard layout has no key for `{}`",
+                            k.ch.unwrap_or('?')
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut flags = 0;
         for m in &chord.modifiers {
             flags |= m.flag;
             self.key(m.keycode, true, flags)?;
             sleep(self.pace.gap);
         }
-        for &k in &chord.keys {
-            self.tap_key(k, flags)?;
+        for s in strokes {
+            self.tap_key(s.code, flags | s.flags)?;
         }
         for m in chord.modifiers.iter().rev() {
             flags &= !m.flag;
@@ -196,16 +301,71 @@ impl Poster {
                 }
             }
             self.post(ev)?;
+            sleep(self.pace.gap.max(TEXT_GAP));
         }
-        sleep(self.pace.gap);
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<()> {
+    /// Typing has nowhere to go while a window is being created (a first cmd+N
+    /// takes TextEdit 700 ms): wait for a field to have the focus. Some apps
+    /// never tell; they are only waited for once.
+    fn wait_for_text_focus(&self) -> Result<()> {
+        static SILENT: Mutex<Option<i32>> = Mutex::new(None);
+        let Some(pid) = ax::front_pid() else {
+            return Ok(());
+        };
+        let silent = || SILENT.lock().unwrap_or_else(|e| e.into_inner());
+        let patience = if *silent() == Some(pid) { 100 } else { 1000 };
+        let give_up = Instant::now() + Duration::from_millis(patience);
+        while !ax::has_text_focus(pid) {
+            self.check_stop()?;
+            if Instant::now() > give_up {
+                *silent() = Some(pid);
+                return Ok(());
+            }
+            sleep(Duration::from_millis(15));
+        }
+        *silent() = None;
+        Ok(())
+    }
+
+    /// `pid`: the app to follow as the text goes in, for long texts.
+    fn type_text(&mut self, text: &str, pid: Option<i32>) -> Result<()> {
+        let mut echo = pid.and_then(ax::Echo::of_focus);
+        let mut silences = 0;
+        // Without a text field, an app may be reading keys: Calculator only
+        // takes the first character of an event. Long texts are meant for a
+        // field that does not tell, which takes them whole.
+        let one_by_one = text.chars().count() <= MAX_KEYED_CHARS
+            && ax::front_pid().is_some_and(|pid| !ax::has_text_focus(pid));
         for piece in chunk_text(text) {
+            self.check_stop()?;
             match piece {
+                TextPiece::Unicode(units) if one_by_one => {
+                    for c in char::decode_utf16(units).flatten() {
+                        self.check_stop()?;
+                        self.unicode(c.encode_utf16(&mut [0; 2]))?;
+                    }
+                }
                 TextPiece::Unicode(units) => self.unicode(&units)?,
-                TextPiece::Key(k) => self.tap_key(k, 0)?,
+                TextPiece::Key(k) => {
+                    self.tap_key(k, 0)?;
+                    if k != KEY_RETURN {
+                        // Tab: the rest goes to the next field.
+                        sleep(Duration::from_millis(20));
+                        echo = pid.and_then(ax::Echo::of_focus);
+                        continue;
+                    }
+                }
+            }
+            if let Some(e) = &mut echo {
+                if !e.wait(ECHO_PATIENCE) {
+                    silences += 1;
+                    if silences > 2 {
+                        // This field does not tell: carry on with pauses only.
+                        echo = None;
+                    }
+                }
             }
         }
         Ok(())
@@ -216,6 +376,7 @@ impl Poster {
             self.move_to(p)?;
         }
         for (vertical, horizontal) in scroll_events(dx, dy) {
+            self.check_stop()?;
             // SAFETY: valid source; non-variadic scroll constructor (macOS 10.13+).
             let ev = unsafe {
                 CGEventCreateScrollWheelEvent2(
@@ -250,15 +411,40 @@ impl Poster {
         match op {
             Op::Click { at, button, count } => self.click(at, button, count),
             Op::Type {
+                pid,
                 focus,
                 text,
                 submit,
             } => {
+                // One event carries a short text whole; longer ones can lose a part.
+                let long = text.encode_utf16().count() > MAX_UNITS_PER_EVENT;
+                let pid = pid.filter(|_| long);
                 if let Some(p) = focus {
                     self.click(p, MouseButton::Left, 1)?;
                     sleep(self.pace.hover);
+                } else {
+                    self.wait_for_text_focus()?;
                 }
-                self.type_text(&text)?;
+                let inserted = match (pid, focus) {
+                    (Some(pid), Some(at)) => {
+                        self.check_stop()?;
+                        ax::insert_text(pid, at, &text)
+                    }
+                    _ => false,
+                };
+                if !inserted {
+                    self.type_text(&text, pid)?;
+                    let what = match pid.and_then(|pid| ax::check_typed(pid, &text)) {
+                        None => None,
+                        Some(ax::Fault::Missing(lost)) => Some(format!("`{lost}` is missing from")),
+                        Some(ax::Fault::Disordered) => Some("parts are out of order in".into()),
+                    };
+                    if let Some(what) = what {
+                        return Err(Error::Platform(format!(
+                            "the text was typed but {what} the field: fix it before going on"
+                        )));
+                    }
+                }
                 if submit {
                     self.tap_key(KEY_RETURN, 0)?;
                 }
@@ -289,6 +475,47 @@ fn open(args: Vec<String>) -> Result<()> {
     }
 }
 
+/// Open an app by name. `open -a` only knows bundle names ("System Settings"),
+/// so fall back to the name the user sees ("Réglages Système").
+fn open_app(name: String) -> Result<()> {
+    // Already open: go to that copy, whichever one is installed elsewhere.
+    if let Some(bundle) = app::running_bundle(&name) {
+        return open(vec![bundle]);
+    }
+    open(vec!["-a".into(), name.clone()]).or_else(|e| match app::find_by_display_name(&name) {
+        Some(path) => open(vec![path]),
+        None => Err(e),
+    })
+}
+
+/// If the user clicked one of our own windows, give the keyboard back to the
+/// app being driven: keys would go to our window.
+fn leave_keyboard_to(target: Option<i32>) -> Result<()> {
+    if !ax::own_window_in_front() {
+        return Ok(());
+    }
+    if let Some(pid) = target {
+        app::activate(pid);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            sleep(Duration::from_millis(10));
+            if !ax::own_window_in_front() {
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::Platform(
+        "GlideAct's own window has the keyboard: open the app to use first".into(),
+    ))
+}
+
+fn front_pid(obs: &Observation) -> Result<i32> {
+    obs.app
+        .as_ref()
+        .map(|a| a.pid)
+        .ok_or_else(|| Error::Platform("no frontmost application".into()))
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
@@ -298,6 +525,16 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 #[async_trait]
 impl Actuator for MacActuator {
     async fn perform(&self, action: &Action, obs: &Observation, speed: ActionSpeed) -> Result<()> {
+        // Keys would go to the password field of the login window.
+        let idle = matches!(
+            action,
+            Action::Wait { .. } | Action::Done { .. } | Action::AskUser { .. }
+        );
+        if !idle && app::screen_is_locked() {
+            return Err(Error::Platform(
+                "the screen is locked: only the user can unlock it, stop here".into(),
+            ));
+        }
         let op = match action {
             Action::Click {
                 target,
@@ -313,6 +550,7 @@ impl Actuator for MacActuator {
                 target,
                 submit,
             } => Op::Type {
+                pid: obs.app.as_ref().map(|a| a.pid),
                 focus: target.map(|t| t.resolve(obs)).transpose()?,
                 text: text.clone(),
                 submit: *submit,
@@ -329,7 +567,15 @@ impl Actuator for MacActuator {
             },
             Action::OpenApp { name } => {
                 let name = name.clone();
-                return blocking(move || open(vec!["-a".into(), name])).await;
+                return blocking(move || open_app(name)).await;
+            }
+            Action::SelectMenu { path } => {
+                let (pid, path) = (front_pid(obs)?, path.clone());
+                return blocking(move || ax::select_menu(pid, &path)).await;
+            }
+            Action::FocusWindow { title } => {
+                let (pid, title) = (front_pid(obs)?, title.clone());
+                return blocking(move || ax::focus_window(pid, &title)).await;
             }
             Action::OpenUrl { url } => {
                 let url = url.trim().to_string();
@@ -346,8 +592,17 @@ impl Actuator for MacActuator {
         };
         // Make sure the takeover tap exists before we start posting events.
         tap::ensure_installed();
+        // Dropping this future (the task was stopped) does not stop the blocking
+        // thread by itself, so tell it.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _stop = StopOnDrop(cancelled.clone());
+        let target = obs.app.as_ref().map(|a| a.pid);
         let last = blocking(move || {
-            let mut poster = Poster::new(speed)?;
+            if matches!(op, Op::Keys(_) | Op::Type { focus: None, .. }) {
+                leave_keyboard_to(target)?;
+            }
+            let _aside = Aside::step(&op.points());
+            let mut poster = Poster::new(speed, cancelled)?;
             poster.run(op)?;
             Ok(poster.last)
         })
@@ -371,5 +626,56 @@ impl Actuator for MacActuator {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// To run with the screen locked: nothing may be sent to the login window.
+    #[tokio::test]
+    #[ignore = "needs a locked screen"]
+    async fn live_locked_screen_gets_nothing() {
+        assert!(app::screen_is_locked(), "lock the screen first");
+        let actuator = MacActuator::new();
+        let keys = Action::PressKeys {
+            keys: vec!["f20".into()],
+        };
+        let before = tap::own_events();
+        let e = actuator
+            .perform(&keys, &Observation::default(), ActionSpeed::Fast)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("locked"), "{e}");
+        assert_eq!(tap::own_events(), before);
+        let wait = Action::Wait { ms: 1 };
+        actuator
+            .perform(&wait, &Observation::default(), ActionSpeed::Fast)
+            .await
+            .unwrap();
+    }
+
+    /// Presses F20, which no app uses, to check that the takeover tap tells our
+    /// events from the user's. Do not touch the mouse or keyboard meanwhile.
+    #[test]
+    #[ignore = "posts key events; needs Accessibility permission"]
+    fn live_own_events_are_not_a_takeover() {
+        const F20: u16 = 0x5A;
+        println!("tap installed: {}", tap::ensure_installed());
+        let mut poster = Poster::new(ActionSpeed::Fast, Default::default()).unwrap();
+        let mut quiet_rounds = 0;
+        for _ in 0..20 {
+            tap::take_human_input();
+            let before = tap::own_events();
+            poster.tap_key(F20, 0).unwrap();
+            sleep(Duration::from_millis(50));
+            let ours = tap::own_events() - before;
+            let human = tap::take_human_input();
+            println!("recognised as ours: {ours}, human input: {human}");
+            // The tap listens to key presses, not releases.
+            quiet_rounds += (ours == 1 && !human) as u32;
+        }
+        assert!(quiet_rounds > 0, "our own events look like a takeover");
     }
 }

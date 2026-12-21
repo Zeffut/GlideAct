@@ -1,43 +1,69 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { api, onAgent, onSummoned, onVoice } from "./lib/api";
-  import type { AgentEvent, Phase, Route } from "./lib/types";
+  import { say } from "./lib/say";
+  import type { AgentEvent, MissingKeys } from "./lib/types";
+  import Orb from "./Orb.svelte";
 
   type Mode = "voice" | "typing";
-  type Step = { description: string; route: Route; failed?: string };
+  type Result = { text: string; ok: boolean; settings?: boolean };
 
   let mode = $state<Mode>("voice");
   let input = $state("");
   let inputEl = $state<HTMLInputElement>();
   let running = $state(false);
-  let phase = $state<Phase | null>(null);
-  let goal = $state("");
   let transcript = $state("");
   let listening = $state(false);
   let level = $state(0);
-  let steps = $state<Step[]>([]);
-  let thinking = $state("");
+  /** What the agent is doing, in a few words. */
+  let doing = $state("");
   let confirm = $state<{ request_id: number; description: string; reason: string } | null>(null);
   let question = $state<string | null>(null);
   let paused = $state<string | null>(null);
-  let result = $state<{ text: string; ok: boolean; ms?: number } | null>(null);
+  let learned = $state<string | null>(null);
+  let result = $state<Result | null>(null);
+  let missing = $state<MissingKeys>({ planner: null, voice: null });
   let lastEsc = 0;
+  let main = $state<HTMLElement>();
 
-  const phaseLabel: Record<Phase, string> = {
-    observing: "Looking",
-    deciding: "Deciding",
-    thinking: "Thinking",
-    acting: "Acting",
-  };
+  const typing = $derived(mode === "typing" || !!question);
+  const asksKey = $derived(!!missing.planner && !running);
+  const mood = $derived(
+    paused || confirm ? "paused" : running ? "working" : result && !result.ok ? "trouble" : listening ? "hearing" : "idle",
+  );
+  const status = $derived(
+    confirm
+      ? "Waiting for you"
+      : paused
+        ? "Paused"
+        : listening && transcript
+          ? transcript
+          : running
+            ? doing || "Working"
+            : transcript && !result
+              ? transcript
+              : "Listening",
+  );
+
+  /** Raw provider errors say little to a user: name the fix. */
+  function failure(error: unknown): Result {
+    const text = String(error);
+    if (/credit balance is too low/i.test(text)) {
+      return { ok: false, text: "No API credits left for this key. Max, Ultra and Team plans include some: claude.ai, Settings, Billing." };
+    }
+    if (/\b40[13]\b|invalid.{0,3}api.{0,3}key/i.test(text)) {
+      return { ok: false, text: "This API key was refused.", settings: true };
+    }
+    return { ok: false, text };
+  }
 
   function reset() {
-    steps = [];
-    thinking = "";
+    doing = "";
     confirm = null;
     question = null;
     paused = null;
+    learned = null;
     result = null;
-    phase = null;
   }
 
   async function submit(text: string) {
@@ -51,9 +77,15 @@
       await api.send({ type: "redirect", text });
     } else {
       reset();
-      goal = text;
       running = true;
-      await api.startTask(text);
+      try {
+        await api.startTask(text);
+      } catch (e) {
+        running = false;
+        input = text;
+        missing = await api.missingKeys();
+        if (!missing.planner) result = failure(e);
+      }
     }
   }
 
@@ -62,17 +94,10 @@
       case "started":
         running = true;
         break;
-      case "phase":
-        phase = e.phase;
-        break;
-      case "thinking":
-        thinking = (thinking + e.delta).slice(-240);
-        break;
       case "action":
-        steps = [...steps.slice(-3), { description: e.description, route: e.route }];
-        break;
-      case "action_failed":
-        steps = [...steps.slice(-3), { description: e.description, route: "planner", failed: e.error }];
+        doing = say(e.description) ?? doing;
+        // While the user is still talking, their words stay on screen.
+        if (!listening) transcript = "";
         break;
       case "confirmation_required":
         confirm = { request_id: e.request_id, description: e.description, reason: e.reason };
@@ -80,6 +105,9 @@
       case "question":
         question = e.question;
         if (mode === "typing") api.focusOverlay().then(() => inputEl?.focus());
+        break;
+      case "preference_learned":
+        learned = e.rule;
         break;
       case "paused":
         paused = e.reason;
@@ -89,18 +117,16 @@
         break;
       case "finished":
         running = false;
-        phase = null;
-        result = { text: e.summary, ok: true, ms: e.elapsed_ms };
+        result = { text: e.summary, ok: true };
         break;
       case "failed":
         running = false;
-        phase = null;
-        result = { text: e.error, ok: false };
+        result = failure(e.error);
         break;
       case "stopped":
         running = false;
-        phase = null;
-        result = { text: "Stopped", ok: false };
+        reset();
+        transcript = "";
         break;
     }
   }
@@ -113,10 +139,15 @@
   }
 
   async function setMode(m: Mode) {
-    mode = m;
     if (m === "voice") {
-      await api.voiceStart();
+      try {
+        await api.voiceStart();
+        mode = m;
+      } catch (e) {
+        result = failure(e);
+      }
     } else {
+      mode = m;
       await api.voiceStop();
       await api.focusOverlay();
       await tick();
@@ -162,7 +193,6 @@
             // The backend already started the task / redirected it; mirror it.
             if (!running) {
               reset();
-              goal = e.text;
             }
             break;
           case "stopped":
@@ -171,208 +201,238 @@
             break;
           case "error":
             listening = false;
-            result = { text: e.message, ok: false };
+            result = failure(e.message);
             break;
         }
       }),
-      onSummoned(() => {
+      onSummoned(async (m) => {
+        missing = m;
         if (!running) {
           result = null;
           transcript = "";
         }
-        if (mode === "typing") inputEl?.focus();
+        // Nobody is listening without the keys: type instead.
+        const silent = m.planner || m.voice || !(await api.getConfig()).voice.enabled;
+        if (mode === "typing" || silent) await setMode("typing");
+        main?.animate(
+          [{ opacity: 0, transform: "translateY(-8px) scale(0.96)" }, { opacity: 1, transform: "none" }],
+          { duration: 180, easing: "ease-out" },
+        );
       }),
     ];
-    return () => subs.forEach((p) => p.then((u) => u()));
+    // The window is exactly as big as what it shows: the rest of the screen stays clickable.
+    const fit = new ResizeObserver(() => main && api.fitOverlay(main.offsetWidth, main.offsetHeight));
+    if (main) fit.observe(main);
+    return () => {
+      fit.disconnect();
+      subs.forEach((p) => p.then((u) => u()));
+    };
   });
 </script>
 
 <svelte:window onkeydown={onKey} />
 
-<main data-tauri-drag-region>
-  <div class="bar" data-tauri-drag-region>
-    <button
-      class={["mic", { on: mode === "voice", hot: listening }]}
-      style:--level={Math.min(1, level * 12)}
-      title="Voice / typing (⌘D)"
-      onclick={() => setMode(mode === "voice" ? "typing" : "voice")}
-    >
-      {mode === "voice" ? "●" : "⌨"}
-    </button>
+<main bind:this={main}>
+  <button
+    class="face"
+    title={typing ? "Speak (⌘D)" : "Type (⌘D)"}
+    aria-label={typing ? "Speak" : "Type"}
+    onclick={() => setMode(mode === "voice" ? "typing" : "voice")}
+  >
+    <Orb {mood} {level} />
+  </button>
 
-    {#if mode === "typing" || question}
+  <div class={["pill", { typing }]} data-tauri-drag-region>
+    {#if typing}
       <input
         bind:this={inputEl}
         bind:value={input}
-        placeholder={question ?? (running ? "Change of plan…" : "What should I do?")}
+        aria-label="Your request"
+        placeholder={question ? "Your answer" : running ? (doing || "Working") : "Ask anything"}
         onkeydown={(e) => e.key === "Enter" && submit(input)}
       />
+      {#if !running}
+        <button class="icon" title="Settings" aria-label="Settings" onclick={() => api.openSettings()}>
+          <svg viewBox="0 0 16 16"><path d="M2 5h6M12 5h2M2 11h2M8 11h6" /><circle cx="10" cy="5" r="1.8" /><circle cx="6" cy="11" r="1.8" /></svg>
+        </button>
+      {/if}
     {:else}
-      <div class="line" data-tauri-drag-region>
-        {#if transcript}
-          <span class="transcript">{transcript}</span>
-        {:else if running}
-          <span class="muted">{goal}</span>
-        {:else}
-          <span class="muted">Listening… (⌘D to type)</span>
-        {/if}
-      </div>
+      <span class="status" title={paused} data-tauri-drag-region>{status}</span>
     {/if}
-
-    {#if running}
-      <span class="phase">{phase ? phaseLabel[phase] : ""}</span>
-      <button class="stop" title="Stop (Esc Esc)" onclick={() => api.stop()}>■</button>
-    {:else}
-      <button class="gear" title="Settings" onclick={() => api.openSettings()}>⚙</button>
-    {/if}
+    <button
+      class="stop"
+      title={running ? "Stop (Esc Esc)" : "Close (Esc)"}
+      aria-label={running ? "Stop" : "Close"}
+      onclick={() => (running ? api.stop() : api.hideOverlay())}
+    ></button>
   </div>
 
   {#if confirm}
-    <div class="panel warn">
-      <div><strong>{confirm.description}</strong></div>
-      <div class="muted">{confirm.reason}</div>
+    <div class="card" role="alertdialog" aria-label="Confirmation">
+      <p>{confirm.description[0]?.toUpperCase() + confirm.description.slice(1)}</p>
+      <p class="muted">{confirm.reason}</p>
       <div class="row">
-        <button class="primary" onclick={() => answerConfirm(true)}>Allow ⏎</button>
-        <button onclick={() => answerConfirm(false)}>Deny esc</button>
+        <button onclick={() => answerConfirm(false)}>Don’t</button>
+        <button class="primary" onclick={() => answerConfirm(true)}>Allow</button>
       </div>
     </div>
-  {:else if paused}
-    <div class="panel"><span class="muted">⏸ {paused}</span></div>
-  {/if}
-
-  {#if steps.length || thinking}
-    <ul class="steps">
-      {#each steps as s}
-        <li class={{ failed: !!s.failed }}>
-          <span class={["badge", { fast: s.route === "fast_path" }]}>{s.route === "fast_path" ? "⚡" : "◆"}</span>
-          {s.description}
-          {#if s.failed}<span class="muted"> — {s.failed}</span>{/if}
-        </li>
-      {/each}
-      {#if thinking && running}
-        <li class="muted thinking">{thinking}</li>
+  {:else if question}
+    <div class="card"><p>{question}</p></div>
+  {:else if asksKey}
+    <div class="card">
+      <p>Add your API key to get started.</p>
+      <div class="row"><button class="primary" onclick={() => api.openSettings()}>Add the key</button></div>
+    </div>
+  {:else if result?.text}
+    <div class="card" role="status">
+      <p>{result.text}</p>
+      {#if result.settings}
+        <div class="row"><button class="primary" onclick={() => api.openSettings()}>Settings</button></div>
       {/if}
-    </ul>
+    </div>
   {/if}
 
-  {#if result}
-    <div class={["panel", { error: !result.ok }]}>
-      {result.text}
-      {#if result.ms !== undefined}<span class="muted"> · {(result.ms / 1000).toFixed(1)} s</span>{/if}
+  {#if learned}
+    <div class="card">
+      <p><span class="muted">I’ll remember:</span> {learned}</p>
+      <div class="row">
+        <button onclick={async () => { if (learned) await api.forgetPreference(learned); learned = null; }}>Forget</button>
+        <button onclick={() => (learned = null)}>OK</button>
+      </div>
     </div>
   {/if}
 </main>
 
 <style>
   main {
-    padding: 8px;
+    width: max-content;
+    max-width: 380px;
+    margin: 0 auto;
+    padding: 8px 18px 20px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    align-items: center;
   }
-  .bar,
-  .panel,
-  .steps {
-    background: var(--bg);
-    backdrop-filter: blur(24px) saturate(1.4);
-    -webkit-backdrop-filter: blur(24px) saturate(1.4);
-    border: 1px solid var(--line);
-    border-radius: 16px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  .face {
+    padding: 0;
+    background: none;
+    border-radius: 50%;
   }
-  .bar {
+  .pill,
+  .card {
+    background: var(--surface);
+    box-shadow: 0 0 0 0.5px var(--line), 0 4px 14px rgba(0, 0, 0, 0.16);
+  }
+  /* Tucked under the orb. */
+  .pill {
+    margin-top: -5px;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    height: 36px;
+    gap: 8px;
+    height: 26px;
+    padding: 0 5px 0 12px;
+    border-radius: 13px;
+    max-width: 340px;
+    box-sizing: border-box;
   }
-  .bar input {
-    flex: 1;
-    border: none;
-    background: transparent;
-    font-size: 15px;
+  .pill.typing {
+    width: 340px;
+    height: 34px;
+    padding: 0 8px 0 15px;
+    border-radius: 17px;
   }
-  .line {
-    flex: 1;
+  .status {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
-    font-size: 15px;
-  }
-  .mic {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    padding: 0;
-    color: var(--muted);
-  }
-  .mic.on {
-    color: var(--accent);
-    box-shadow: 0 0 0 calc(var(--level) * 6px) rgba(110, 231, 183, 0.25);
-    transition: box-shadow 60ms linear;
-  }
-  .mic.hot {
-    color: #fff;
-    background: rgba(110, 231, 183, 0.35);
-  }
-  .phase {
-    color: var(--muted);
     font-size: 12px;
-    min-width: 60px;
-    text-align: right;
+    font-weight: 500;
+  }
+  input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    padding: 0;
+    font-size: 14px;
+  }
+  input::placeholder {
+    color: var(--muted);
   }
   .stop {
-    color: var(--warn);
+    flex: none;
+    width: 17px;
+    height: 17px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    background: var(--fg);
   }
-  .panel {
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
+  .stop:hover {
+    background: var(--fg);
+    opacity: 0.75;
   }
-  .panel.warn {
-    border-color: rgba(248, 113, 113, 0.5);
+  .stop::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 1.5px;
+    background: var(--on-fg);
   }
-  .panel.error {
-    color: var(--warn);
+  .icon {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    background: none;
+    color: var(--muted);
   }
-  .row {
-    display: flex;
-    gap: 8px;
-  }
-  .steps {
-    list-style: none;
-    margin: 0;
-    padding: 8px 12px;
-    font-size: 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .steps li {
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-  .steps li.failed {
-    color: var(--warn);
-  }
-  .badge {
-    display: inline-block;
+  .icon svg {
+    display: block;
     width: 16px;
-    color: var(--accent);
+    margin: auto;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.4;
+    stroke-linecap: round;
   }
-  .badge.fast {
-    color: var(--fast);
+  .card {
+    margin-top: 10px;
+    padding: 12px 16px;
+    border-radius: 18px;
+    font-size: 14px;
+    line-height: 1.4;
+    animation: appear 160ms ease-out;
   }
-  .thinking {
-    font-style: italic;
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 8;
+    line-clamp: 8;
+    overflow: hidden;
+    user-select: text;
+    -webkit-user-select: text;
   }
   .muted {
     color: var(--muted);
   }
-  .transcript {
-    color: var(--fg);
+  p.muted {
+    font-size: 12px;
+    margin-top: 2px;
+  }
+  .row {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  @keyframes appear {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
   }
 </style>

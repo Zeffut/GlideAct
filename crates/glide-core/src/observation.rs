@@ -6,6 +6,7 @@
 //! Pixels are optional and only attached when the planner needs them.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 
@@ -105,6 +106,13 @@ impl UiElement {
         )
     }
 
+    /// Whether the text rendering shows it.
+    fn is_listed(&self) -> bool {
+        let says = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let named = says(&self.name) || says(&self.value);
+        (self.is_interactive() || (named && self.role != "group")) && !self.frame.is_empty()
+    }
+
     /// Short human/LLM readable label, e.g. `button "Send"`.
     pub fn label(&self) -> String {
         let mut s = self.role.clone();
@@ -124,6 +132,26 @@ pub struct AppInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
     pub pid: i32,
+}
+
+/// A window of any application.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub frame: Rect,
+    /// On this Space and not entirely behind another window.
+    pub visible: bool,
+}
+
+impl WindowInfo {
+    fn label(&self) -> String {
+        match &self.title {
+            Some(t) => format!("{} \"{}\"", self.app, truncate(t, 60)),
+            None => self.app.clone(),
+        }
+    }
 }
 
 /// Encoded screenshot. `data` is PNG or JPEG bytes.
@@ -192,6 +220,27 @@ pub struct Observation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_title: Option<String>,
     pub elements: Vec<UiElement>,
+    /// Titles in the frontmost app's menu bar, usable with `select_menu`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub menus: Vec<String>,
+    /// Titles of the frontmost app's other windows, usable with `focus_window`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_windows: Vec<String>,
+    /// Address of the web page, or of the file, shown in the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Text selected where the keyboard focus is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// There is more on screen than `elements` holds.
+    #[serde(default)]
+    pub partial: bool,
+    /// Windows of every application, front to back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowInfo>,
+    /// Names of the applications that are open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_apps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<Screenshot>,
     /// Pointer position at capture time.
@@ -267,18 +316,39 @@ impl Observation {
             }
             _ => {}
         }
+        if let Some(u) = &self.url {
+            let _ = writeln!(out, "page: {}", truncate(u, 200));
+        }
+        if let Some(e) = self.focused() {
+            let _ = writeln!(out, "keyboard focus: [{}] {}", e.id, e.label());
+        }
+        if let Some(t) = &self.selection {
+            let _ = writeln!(out, "selected text: \"{}\"", truncate(t, 500));
+        }
         let _ = writeln!(
             out,
             "screen: {}x{}",
             self.screen.width as i64, self.screen.height as i64
         );
+        let mut line = |label: &str, items: &[String], max: usize| {
+            if !items.is_empty() {
+                let shown: Vec<_> = items.iter().take(max).map(|i| truncate(i, 120)).collect();
+                let _ = writeln!(out, "{label}: {}", shown.join(" | "));
+            }
+        };
+        line("menus", &self.menus, 30);
+        line("other windows", &self.other_windows, 30);
+        if self.windows.is_empty() {
+            line("open apps", &self.running_apps, 30);
+        } else {
+            let (visible, hidden) = self.desktop();
+            line("visible behind or beside, front to back", &visible, 10);
+            line("open but out of sight", &hidden, 25);
+        }
         let mut lines = 0usize;
         let mut omitted = 0usize;
         for e in &self.elements {
-            let named = e.name.as_deref().is_some_and(|n| !n.trim().is_empty())
-                || e.value.as_deref().is_some_and(|v| !v.trim().is_empty());
-            let keep = e.is_interactive() || (named && e.role != "group");
-            if !keep || e.frame.is_empty() {
+            if !e.is_listed() {
                 continue;
             }
             if lines >= max_lines {
@@ -309,8 +379,116 @@ impl Observation {
         }
         if omitted > 0 {
             let _ = writeln!(out, "… {omitted} more elements omitted");
+        } else if self.partial {
+            out.push_str("… the listing is incomplete, there is more on screen\n");
         }
         out
+    }
+
+    /// The rest of the desktop: windows in sight, then everything else that is
+    /// open. The window in front, described by the rest of the listing, is left out.
+    fn desktop(&self) -> (Vec<String>, Vec<String>) {
+        let front = self.app.as_ref().map(|a| a.name.as_str());
+        let mut skipped = false;
+        let (mut visible, mut hidden) = (Vec::new(), Vec::new());
+        for w in &self.windows {
+            if !skipped && w.visible && Some(w.app.as_str()) == front {
+                skipped = true;
+                continue;
+            }
+            if w.visible {
+                let f = &w.frame;
+                visible.push(format!(
+                    "{} @({},{} {}x{})",
+                    w.label(),
+                    f.x as i64,
+                    f.y as i64,
+                    f.w as i64,
+                    f.h as i64
+                ));
+            } else if !hidden.contains(&w.label()) {
+                hidden.push(w.label());
+            }
+        }
+        for app in &self.running_apps {
+            let known = Some(app.as_str()) == front || self.windows.iter().any(|w| w.app == *app);
+            if !known {
+                hidden.push(app.clone());
+            }
+        }
+        (visible, hidden)
+    }
+
+    /// What is different from `before`, in a few lines; `None` if nothing
+    /// worth telling is.
+    pub fn changes_since(&self, before: &Observation) -> Option<String> {
+        const SHOWN: usize = 8;
+        let mut out = Vec::new();
+        let name = |o: &Observation| o.app.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+        let window = |o: &Observation| {
+            let t = o.window_title.as_deref().unwrap_or_default();
+            format!("\"{}\"", truncate(t, 80))
+        };
+        let moved = name(self) != name(before);
+        if moved {
+            out.push(format!(
+                "in front: {} {} (was {} {})",
+                name(self),
+                window(self),
+                name(before),
+                window(before)
+            ));
+        } else if self.window_title != before.window_title {
+            out.push(format!("window: {} (was {})", window(self), window(before)));
+        }
+        if self.url != before.url {
+            if let Some(u) = &self.url {
+                out.push(format!("page: {}", truncate(u, 200)));
+            }
+        }
+        if !moved {
+            type Seen<'a> = BTreeMap<(&'a str, &'a str), Vec<&'a UiElement>>;
+            fn index(o: &Observation) -> Seen<'_> {
+                let mut m = Seen::new();
+                for e in o.elements.iter().filter(|e| e.is_listed()) {
+                    let name = e.name.as_deref().unwrap_or_default();
+                    m.entry((&e.role, name)).or_default().push(e);
+                }
+                m
+            }
+            let (old, new) = (index(before), index(self));
+            // In reading order, which the maps lose.
+            let only_in = |o: &Observation, other: &Seen<'_>| -> Vec<String> {
+                o.elements
+                    .iter()
+                    .filter(|e| e.is_listed())
+                    .filter_map(|e| {
+                        let name = e.name.as_deref().filter(|n| !n.is_empty())?;
+                        (!other.contains_key(&(e.role.as_str(), name)))
+                            .then(|| format!("{} \"{}\"", e.role, truncate(name, 60)))
+                    })
+                    .collect()
+            };
+            let mut tell = |label: &str, items: Vec<String>| {
+                if !items.is_empty() {
+                    let more = items.len().saturating_sub(SHOWN);
+                    let shown = items[..items.len().min(SHOWN)].join(", ");
+                    let more = (more > 0).then(|| format!(" and {more} more"));
+                    out.push(format!("{label}: {shown}{}", more.unwrap_or_default()));
+                }
+            };
+            tell("appeared", only_in(self, &old));
+            tell("gone", only_in(before, &new));
+            let values = new.iter().filter_map(|(key, now)| {
+                // Only when it is certain which one it was.
+                let ([now], [was]) = (now.as_slice(), old.get(key)?.as_slice()) else {
+                    return None;
+                };
+                (now.value != was.value).then(|| now.label())
+            });
+            tell("now", values.collect());
+        }
+        (!out.is_empty()).then(|| out.join("\n"))
     }
 }
 
@@ -403,6 +581,78 @@ pub(crate) mod tests {
         assert_eq!(a.fingerprint(), b.fingerprint());
         b.elements[4].value = Some("x".into());
         assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn compact_text_shows_what_is_beyond_the_window() {
+        let mut o = sample();
+        o.menus = vec!["Fichier".into(), "Édition".into()];
+        o.running_apps = vec!["Mail".into(), "Finder".into()];
+        let txt = o.to_compact_text(100);
+        assert!(txt.contains("menus: Fichier | Édition\n"));
+        assert!(txt.contains("open apps: Mail | Finder\n"));
+        assert!(!txt.contains("other windows"));
+    }
+
+    #[test]
+    fn compact_text_tells_where_the_user_is() {
+        let win = |app: &str, title: &str, visible| WindowInfo {
+            app: app.into(),
+            title: (!title.is_empty()).then(|| title.into()),
+            frame: Rect {
+                x: 0.0,
+                y: 33.0,
+                w: 700.0,
+                h: 900.0,
+            },
+            visible,
+        };
+        let mut o = sample();
+        o.url = Some("https://mail.example.com/inbox".into());
+        o.selection = Some("see you Friday".into());
+        o.partial = true;
+        o.elements[4].focused = true;
+        o.windows = vec![
+            win("Mail", "Inbox", true),
+            win("Notes", "Shopping", true),
+            win("Mail", "Draft", false),
+            win("Zen", "News", false),
+            win("Zen", "News", false),
+        ];
+        o.running_apps = vec!["Mail".into(), "Zen".into(), "Finder".into()];
+        let txt = o.to_compact_text(100);
+        for line in [
+            "page: https://mail.example.com/inbox\n",
+            "keyboard focus: [4] textfield \"To:\"\n",
+            "selected text: \"see you Friday\"\n",
+            "visible behind or beside, front to back: Notes \"Shopping\" @(0,33 700x900)\n",
+            "open but out of sight: Mail \"Draft\" | Zen \"News\" | Finder\n",
+            "the listing is incomplete",
+        ] {
+            assert!(txt.contains(line), "{line} in {txt}");
+        }
+        assert!(!txt.contains("open apps"));
+    }
+
+    #[test]
+    fn changes_are_told_in_a_few_words() {
+        let before = sample();
+        assert_eq!(sample().changes_since(&before), None);
+
+        let mut after = sample();
+        after.elements[3].name = Some("Undo".into());
+        after.elements[4].value = Some("bob".into());
+        let told = after.changes_since(&before).unwrap();
+        assert_eq!(
+            told,
+            "appeared: button \"Undo\"\ngone: button \"Delete\"\nnow: textfield \"To:\" value=\"bob\""
+        );
+
+        // Another app: its whole content is new, the listing shows it.
+        after.app.as_mut().unwrap().name = "Notes".into();
+        after.window_title = Some("Shopping".into());
+        let told = after.changes_since(&before).unwrap();
+        assert_eq!(told, "in front: Notes \"Shopping\" (was Mail \"Inbox\")");
     }
 
     #[test]

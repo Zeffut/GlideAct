@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<title>glide prête</title>
+<style>body { height: 4000px; font: 16px sans-serif } textarea, div { width: 500px; height: 120px; overflow: auto; border: 1px solid }</style>
+<button aria-label="Appuie" onclick="say('bouton')">Appuie</button>
+<input aria-label="Champ court" oninput="say('court ' + this.value)">
+<textarea aria-label="Champ long" oninput="say(this.value === long ? 'long exact' : 'long ' + diff(this.value))"></textarea>
+<div aria-label="Champ riche" role="textbox" aria-multiline="true" contenteditable
+     oninput="const s = this.innerText.replace(/\u00a0/g, ' '); say(s.trim() === long.trim() ? 'riche exact' : 'riche ' + diff(s))"></div>
+<script>
+  // The title is what the live test reads: it proves the page's scripts ran.
+  const long = 'Le vif zéphyr jubile sur les kumquats du clown gracieux. '.repeat(20);
+  // First difference with `long`, to tell what went missing.
+  const diff = (s) => {
+    let i = 0;
+    while (i < s.length && s[i] === long[i]) i++;
+    return `${s.length} caractères, écart à ${i} : ${JSON.stringify(s.slice(i, i + 24))}`;
+  };
+  const say = (what) => { document.title = 'glide ' + what; };
+  addEventListener('scroll', () => say('défilée'), { once: true });
+</script>
+</html>

@@ -8,6 +8,7 @@ provider = "anthropic"            # "anthropic" | "openai-compatible"
 model = "claude-sonnet-5-5"
 api_key_env = "ANTHROPIC_API_KEY"
 max_tokens = 2048
+effort = "low"                    # Anthropic only: "low" = fastest, "medium", "high" = thinks more
 
 # Examples:
 # OpenAI:      provider = "openai-compatible", model = "gpt-5.2",  api_key_env = "OPENAI_API_KEY"
@@ -26,6 +27,7 @@ fast_path_min_confidence = 0.85   # run single-step commands without the planner
 risk_threshold = 0.5              # ask before acting when P(irreversible) >= this
 completion_threshold = 0.9        # stop early when P(goal reached) >= this
 timeout_ms = 1500                 # fall back to the planner if Jev is slower than this
+speculate = true                  # ask the planner at the same time: faster, some unused tokens
 
 # ── Voice ──────────────────────────────────────────────────────────────────────
 [voice]
@@ -33,11 +35,14 @@ enabled = true
 vad_threshold = 0.015
 end_of_speech_ms = 600
 
-[voice.stt]                       # any OpenAI-compatible /audio/transcriptions endpoint
+[voice.stt]
+engine = "local"                  # "local": on this Mac, no key | "api": the endpoint below
+model_path = ""                   # empty = ~/Library/Application Support/GlideAct/models/ggml-large-v3-turbo-q5_0.bin
+# For engine = "api": any OpenAI-compatible /audio/transcriptions endpoint
 base_url = "https://api.groq.com/openai/v1"
 model = "whisper-large-v3-turbo"
 api_key_env = "GROQ_API_KEY"
-language = ""                     # "fr", "en"... empty = auto-detect
+language = ""                     # "fr", "en"... empty = language of the Mac (local) or auto-detect (api)
 
 # ── Agent ──────────────────────────────────────────────────────────────────────
 [agent]
@@ -51,8 +56,9 @@ custom_instructions = ""          # e.g. "Use Apple Mail for email."
 
 [safety]
 confirm_irreversible = true
-blocked_apps = ["Keychain Access", "1Password"]
+# App names or bundle ids (names depend on the language of the Mac).
+blocked_apps = ["Keychain Access", "com.apple.keychainaccess", "com.apple.Passwords", "1Password", "com.1password.1password"]
 
 [ui]
-hotkey = "Alt+Space"
+hotkey = "Alt+Shift+Space"        # Alt+Space is often taken by another assistant
 push_to_talk = false

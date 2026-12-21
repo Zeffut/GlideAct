@@ -13,6 +13,11 @@ use std::collections::HashMap;
 
 const DEFAULT_BASE: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
+/// Actions must start quickly: at `low`, Claude skips thinking on most requests.
+/// Without it the API thinks at length before every step.
+const DEFAULT_EFFORT: &str = "low";
+/// Thinking counts towards `max_tokens`; keep it from cutting an action short.
+const THINKING_ROOM: u32 = 4096;
 
 pub struct AnthropicModel {
     client: reqwest::Client,
@@ -22,6 +27,7 @@ pub struct AnthropicModel {
     base: String,
     max_tokens: u32,
     vision: bool,
+    effort: Option<String>,
 }
 
 impl AnthropicModel {
@@ -31,10 +37,12 @@ impl AnthropicModel {
         base_url: Option<String>,
         max_tokens: u32,
         vision: bool,
+        effort: Option<String>,
     ) -> Result<Self> {
         let base = base_url.unwrap_or_else(|| DEFAULT_BASE.into());
         let base = base.trim_end_matches('/');
         let base = base.strip_suffix("/v1").unwrap_or(base).to_string();
+        let effort = takes_effort(&model).then(|| effort.unwrap_or_else(|| DEFAULT_EFFORT.into()));
         Ok(Self {
             client: crate::http_client()?,
             id: format!("anthropic/{model}"),
@@ -43,6 +51,7 @@ impl AnthropicModel {
             base,
             max_tokens,
             vision,
+            effort,
         })
     }
 
@@ -65,13 +74,13 @@ impl LanguageModel for AnthropicModel {
     }
 
     async fn stream(&self, req: ModelRequest) -> Result<BoxStream<'static, Result<ModelEvent>>> {
-        let body = build_body(&self.model, self.max_tokens, &req);
+        let body = build_body(&self.model, self.max_tokens, self.effort.as_deref(), &req);
         let resp = self
             .request(reqwest::Method::POST, "/v1/messages")
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Model(format!("anthropic request failed: {e}")))?;
+            .map_err(|e| Error::Connection(format!("anthropic request failed: {e}")))?;
         if !resp.status().is_success() {
             return Err(error_for_status("anthropic", resp).await);
         }
@@ -89,7 +98,28 @@ impl LanguageModel for AnthropicModel {
     }
 }
 
-pub(crate) fn build_body(model: &str, default_max_tokens: u32, req: &ModelRequest) -> Value {
+/// Models from before the `effort` setting, which refuse it.
+fn takes_effort(model: &str) -> bool {
+    ![
+        "claude-3",
+        "haiku-4",
+        "sonnet-4-0",
+        "sonnet-4-2",
+        "sonnet-4-5",
+        "opus-4-0",
+        "opus-4-1",
+        "opus-4-2",
+    ]
+    .iter()
+    .any(|old| model.contains(old))
+}
+
+pub(crate) fn build_body(
+    model: &str,
+    default_max_tokens: u32,
+    effort: Option<&str>,
+    req: &ModelRequest,
+) -> Value {
     let max_tokens = if req.max_tokens > 0 {
         req.max_tokens
     } else {
@@ -101,6 +131,10 @@ pub(crate) fn build_body(model: &str, default_max_tokens: u32, req: &ModelReques
         "stream": true,
         "messages": req.messages.iter().map(message_json).collect::<Vec<_>>(),
     });
+    if let Some(effort) = effort {
+        body["output_config"] = json!({ "effort": effort });
+        body["max_tokens"] = json!(max_tokens.saturating_add(THINKING_ROOM));
+    }
     if !req.system.is_empty() {
         body["system"] = json!([{
             "type": "text",
@@ -277,6 +311,15 @@ impl Mapper for AnthropicMapper {
             }
             "message_delta" => {
                 if let Some(r) = v.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    if r == "refusal" {
+                        // Not an answer: without this the task would look done.
+                        let why = v
+                            .pointer("/delta/stop_details/category")
+                            .and_then(Value::as_str)
+                            .map(|c| format!(" ({c})"))
+                            .unwrap_or_default();
+                        return Err(Error::Model(format!("Claude declined this request{why}")));
+                    }
                     self.stop_reason = Some(match r {
                         "end_turn" => StopReason::EndTurn,
                         "tool_use" => StopReason::ToolUse,
@@ -304,7 +347,12 @@ impl Mapper for AnthropicMapper {
                     .pointer("/error/type")
                     .and_then(Value::as_str)
                     .unwrap_or("error");
-                return Err(Error::Model(format!("anthropic {ty}: {msg}")));
+                let text = format!("anthropic {ty}: {msg}");
+                return Err(if matches!(ty, "overloaded_error" | "api_error") {
+                    Error::Connection(text)
+                } else {
+                    Error::Model(text)
+                });
             }
             _ => {} // ping and future event types
         }
@@ -315,7 +363,7 @@ impl Mapper for AnthropicMapper {
         if self.done {
             Ok(vec![])
         } else {
-            Err(Error::Model(
+            Err(Error::Connection(
                 "anthropic stream ended before message_stop".into(),
             ))
         }
@@ -491,8 +539,9 @@ data: {"type":"message_stop"}
             max_tokens: 0,
             temperature: Some(0.0),
         };
-        let b = build_body("claude-x", 2048, &req);
+        let b = build_body("claude-x", 2048, None, &req);
         assert_eq!(b["max_tokens"], 2048);
+        assert!(b.get("output_config").is_none());
         assert_eq!(b["stream"], true);
         assert_eq!(b["system"][0]["cache_control"]["type"], "ephemeral");
         assert!(b["tools"][0].get("cache_control").is_none());
@@ -503,5 +552,37 @@ data: {"type":"message_stop"}
         assert_eq!(last[1]["type"], "text");
         assert_eq!(last[2]["source"]["media_type"], "image/png");
         assert_eq!(b["messages"][1]["content"][0]["input"]["element"], 1);
+
+        let b = build_body("claude-sonnet-5-5", 2048, Some("low"), &req);
+        assert_eq!(b["output_config"]["effort"], "low");
+        assert_eq!(b["max_tokens"], 2048 + THINKING_ROOM);
+    }
+
+    #[test]
+    fn fast_by_default_where_supported() {
+        let effort = |model: &str, e: Option<&str>| {
+            let e = e.map(String::from);
+            AnthropicModel::new("k".into(), model.into(), None, 2048, true, e)
+                .unwrap()
+                .effort
+        };
+        assert_eq!(effort("claude-sonnet-5-5", None).as_deref(), Some("low"));
+        assert_eq!(
+            effort("claude-opus-5-5", Some("high")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(effort("claude-haiku-5-5", None).as_deref(), Some("low"));
+        assert_eq!(effort("claude-haiku-4-5", Some("low")), None);
+        assert_eq!(effort("claude-sonnet-4-5-20250929", None), None);
+    }
+
+    #[test]
+    fn refusal_is_an_error() {
+        let evs = run_fixture(
+            AnthropicMapper::default(),
+            &["event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"}}}\n\n"],
+        );
+        let e = evs[0].as_ref().unwrap_err().to_string();
+        assert!(e.contains("declined") && e.contains("cyber"), "{e}");
     }
 }

@@ -11,7 +11,7 @@
 use crate::action::Action;
 use crate::config::{FastConfig, SafetyConfig};
 use crate::judge::{FastJudge, Question};
-use crate::observation::Observation;
+use crate::observation::{Observation, UiElement};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,6 +46,9 @@ const RISKY_WORDS: &[&str] = &[
     "discard",
     "reset",
     "place order",
+    "subscribe",
+    "update",
+    "sign",
     // fr
     "envoyer",
     "supprimer",
@@ -60,6 +63,11 @@ const RISKY_WORDS: &[&str] = &[
     "désinstaller",
     "vider la corbeille",
     "réinitialiser",
+    "mettre à jour",
+    "s'abonner",
+    "réserver",
+    "signer",
+    "confirmer",
     // es / de
     "enviar",
     "eliminar",
@@ -69,6 +77,28 @@ const RISKY_WORDS: &[&str] = &[
     "löschen",
     "bezahlen",
     "kaufen",
+];
+
+/// Words found in the label or placeholder of fields where Return sends what
+/// was typed: chats, comments, posts.
+const MESSAGE_FIELD_WORDS: &[&str] = &[
+    "message",
+    "send",
+    "reply",
+    "comment",
+    "chat",
+    "tweet",
+    "envoyer",
+    "répondre",
+    "réponse",
+    "commentaire",
+    "discuter",
+    "mensaje",
+    "responder",
+    "comentario",
+    "nachricht",
+    "antworten",
+    "kommentar",
 ];
 
 const RISKY_CHORDS: &[&[&str]] = &[
@@ -98,8 +128,21 @@ fn normalize_key(k: &str) -> String {
     }
 }
 
-/// Zero-latency rule check.
-pub fn rule_check(action: &Action, obs: &Observation, cfg: &SafetyConfig) -> Verdict {
+fn is_message_field(e: &UiElement) -> bool {
+    matches!(e.role.as_str(), "textfield" | "textarea" | "combobox")
+        && [e.name.as_deref(), e.description.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|t| MESSAGE_FIELD_WORDS.iter().any(|w| contains_word(t, w)))
+}
+
+/// Zero-latency rule check. `focus` is the element that gets key presses.
+pub fn rule_check(
+    action: &Action,
+    obs: &Observation,
+    focus: Option<&UiElement>,
+    cfg: &SafetyConfig,
+) -> Verdict {
     if let Some(app) = &obs.app {
         let blocked = cfg.blocked_apps.iter().any(|b| {
             b.eq_ignore_ascii_case(&app.name) || app.bundle_id.as_deref().is_some_and(|id| id == b)
@@ -136,13 +179,54 @@ pub fn rule_check(action: &Action, obs: &Observation, cfg: &SafetyConfig) -> Ver
             }
             Verdict::Allow
         }
+        Action::TypeText {
+            target,
+            submit,
+            text,
+            ..
+        } => {
+            let field = match target {
+                Some(crate::action::Target::Element { element }) => obs.element(*element),
+                Some(_) => None,
+                None => focus,
+            };
+            // A newline is typed as Return, so it sends just the same.
+            if (*submit || text.contains('\n')) && field.is_some_and(is_message_field) {
+                Verdict::Confirm("this sends the message".into())
+            } else {
+                Verdict::Allow
+            }
+        }
+        Action::SelectMenu { path } => {
+            let text = path.join(" ");
+            match RISKY_WORDS.iter().find(|w| contains_word(&text, w)) {
+                Some(w) => Verdict::Confirm(format!(
+                    "menu {} looks irreversible ({w})",
+                    path.join(" > ")
+                )),
+                None => Verdict::Allow,
+            }
+        }
         Action::PressKeys { keys } => {
             let norm: Vec<String> = keys.iter().map(|k| normalize_key(k)).collect();
             let risky = RISKY_CHORDS
                 .iter()
                 .any(|c| c.len() == norm.len() && c.iter().all(|k| norm.iter().any(|n| n == k)));
+            let enter = norm
+                .iter()
+                .any(|k| matches!(k.as_str(), "return" | "enter"));
+            let only = |allowed: &[&str]| norm.iter().all(|k| allowed.contains(&k.as_str()));
             if risky {
                 Verdict::Confirm(format!("{} deletes content", keys.join("+")))
+            } else if norm.len() == 3
+                && only(&["cmd", "shift", "d"])
+                && obs.app.as_ref().is_some_and(|a| a.name == "Mail")
+            {
+                Verdict::Confirm("this sends the email".into())
+            } else if enter && norm.iter().any(|k| k == "cmd") {
+                Verdict::Confirm(format!("{} usually sends or submits", keys.join("+")))
+            } else if enter && only(&["return", "enter"]) && focus.is_some_and(is_message_field) {
+                Verdict::Confirm("return sends this message".into())
             } else {
                 Verdict::Allow
             }
@@ -174,9 +258,10 @@ impl SafetyGate {
         &self,
         action: &Action,
         obs: &Observation,
+        focus: Option<&UiElement>,
         p_irreversible: f32,
     ) -> Verdict {
-        let v = rule_check(action, obs, &self.cfg);
+        let v = rule_check(action, obs, focus, &self.cfg);
         if !matches!(v, Verdict::Allow) || !self.cfg.confirm_irreversible || !action.mutates_ui() {
             return v;
         }
@@ -190,14 +275,20 @@ impl SafetyGate {
         }
     }
 
-    pub async fn assess(&self, goal: &str, action: &Action, obs: &Observation) -> Verdict {
-        let v = rule_check(action, obs, &self.cfg);
+    pub async fn assess(
+        &self,
+        goal: &str,
+        action: &Action,
+        obs: &Observation,
+        focus: Option<&UiElement>,
+    ) -> Verdict {
+        let v = rule_check(action, obs, focus, &self.cfg);
         if !matches!(v, Verdict::Allow) || !self.cfg.confirm_irreversible {
             return v;
         }
         // Only actions that can commit something are worth a judge call.
         let worth_asking = match action {
-            Action::Click { .. } => true,
+            Action::Click { .. } | Action::SelectMenu { .. } => true,
             Action::TypeText { submit, .. } => *submit,
             Action::PressKeys { keys } => keys
                 .iter()
@@ -211,9 +302,7 @@ impl SafetyGate {
         let state = format!(
             "User request: {goal}\nProposed action: {}\nFocused element: {}\n\nScreen:\n{}",
             action.describe(Some(obs)),
-            obs.focused()
-                .map(|e| e.label())
-                .unwrap_or_else(|| "none".into()),
+            focus.map(|e| e.label()).unwrap_or_else(|| "none".into()),
             obs.to_compact_text(120)
         );
         let mut q = BTreeMap::new();
@@ -255,6 +344,10 @@ mod tests {
     use crate::action::{MouseButton, Target};
     use crate::observation::tests::sample;
 
+    fn check(action: &Action, obs: &Observation, cfg: &SafetyConfig) -> Verdict {
+        rule_check(action, obs, obs.focused(), cfg)
+    }
+
     fn click(id: u32) -> Action {
         Action::Click {
             target: Target::Element { element: id },
@@ -267,15 +360,9 @@ mod tests {
     fn risky_buttons_need_confirmation() {
         let obs = sample();
         let cfg = SafetyConfig::default();
-        assert!(matches!(
-            rule_check(&click(2), &obs, &cfg),
-            Verdict::Confirm(_)
-        )); // Send
-        assert!(matches!(
-            rule_check(&click(3), &obs, &cfg),
-            Verdict::Confirm(_)
-        )); // Delete
-        assert_eq!(rule_check(&click(4), &obs, &cfg), Verdict::Allow); // To:
+        assert!(matches!(check(&click(2), &obs, &cfg), Verdict::Confirm(_))); // Send
+        assert!(matches!(check(&click(3), &obs, &cfg), Verdict::Confirm(_))); // Delete
+        assert_eq!(check(&click(4), &obs, &cfg), Verdict::Allow); // To:
     }
 
     #[test]
@@ -293,11 +380,55 @@ mod tests {
         let a = Action::PressKeys {
             keys: vec!["command".into(), "backspace".into()],
         };
-        assert!(matches!(rule_check(&a, &obs, &cfg), Verdict::Confirm(_)));
+        assert!(matches!(check(&a, &obs, &cfg), Verdict::Confirm(_)));
         let b = Action::PressKeys {
             keys: vec!["cmd".into(), "c".into()],
         };
-        assert_eq!(rule_check(&b, &obs, &cfg), Verdict::Allow);
+        assert_eq!(check(&b, &obs, &cfg), Verdict::Allow);
+    }
+
+    #[test]
+    fn return_in_a_chat_field_sends() {
+        let cfg = SafetyConfig::default();
+        let mut obs = sample();
+        obs.elements[4].name = Some("Envoyer un message à Marie".into());
+        let field = obs.element(4);
+        let keys = |k: &[&str]| Action::PressKeys {
+            keys: k.iter().map(|s| s.to_string()).collect(),
+        };
+        let typed = |text: &str, submit| Action::TypeText {
+            text: text.into(),
+            target: None,
+            submit,
+        };
+        let confirms =
+            |a: &Action, focus| matches!(rule_check(a, &obs, focus, &cfg), Verdict::Confirm(_));
+        assert!(confirms(&keys(&["return"]), field));
+        assert!(confirms(&typed("ok", true), field));
+        assert!(confirms(&typed("ok\nsuite", false), field));
+        assert!(confirms(&keys(&["cmd", "return"]), None));
+        assert!(confirms(&keys(&["shift", "cmd", "d"]), None), "Mail: send");
+        // Drafting, a new line and other fields stay immediate.
+        assert!(!confirms(&typed("ok", false), field));
+        assert!(!confirms(&keys(&["shift", "return"]), field));
+        assert!(!confirms(&keys(&["return"]), None));
+        assert!(!confirms(&typed("github.com", true), obs.element(0)));
+    }
+
+    #[test]
+    fn destructive_menu_commands() {
+        let cfg = SafetyConfig::default();
+        let menu = |p: &[&str]| Action::SelectMenu {
+            path: p.iter().map(|s| s.to_string()).collect(),
+        };
+        assert!(matches!(
+            check(&menu(&["Finder", "Vider la corbeille…"]), &sample(), &cfg),
+            Verdict::Confirm(_)
+        ));
+        assert_eq!(
+            check(&menu(&["Fichier", "Nouvel onglet"]), &sample(), &cfg),
+            Verdict::Allow
+        );
     }
 
     #[test]
@@ -305,7 +436,14 @@ mod tests {
         let mut obs = sample();
         obs.app.as_mut().unwrap().name = "1Password".into();
         assert!(matches!(
-            rule_check(&click(4), &obs, &SafetyConfig::default()),
+            check(&click(4), &obs, &SafetyConfig::default()),
+            Verdict::Block(_)
+        ));
+        let app = obs.app.as_mut().unwrap();
+        app.name = "Trousseaux d’accès".into();
+        app.bundle_id = Some("com.apple.keychainaccess".into());
+        assert!(matches!(
+            check(&click(4), &obs, &SafetyConfig::default()),
             Verdict::Block(_)
         ));
     }
@@ -316,6 +454,6 @@ mod tests {
             confirm_irreversible: false,
             ..Default::default()
         };
-        assert_eq!(rule_check(&click(2), &sample(), &cfg), Verdict::Allow);
+        assert_eq!(check(&click(2), &sample(), &cfg), Verdict::Allow);
     }
 }

@@ -44,6 +44,7 @@ pub fn build_model(cfg: &ProviderConfig) -> Result<Arc<dyn LanguageModel>> {
                 cfg.base_url.clone(),
                 cfg.max_tokens,
                 vision,
+                cfg.effort.clone().filter(|e| !e.is_empty()),
             )?)
         }
         ProviderKind::OpenaiCompatible => Arc::new(OpenAiCompatModel::new(
@@ -147,6 +148,7 @@ mod tests {
             base_url: Some("http://localhost:11434/v1".into()),
             api_key_env: None,
             vision: None,
+            effort: None,
             max_tokens: 1024,
         };
         let m = build_model(&ollama).unwrap();

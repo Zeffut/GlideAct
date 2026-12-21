@@ -78,7 +78,7 @@ impl LanguageModel for OpenAiCompatModel {
             .json(&body)
             .send()
             .await
-            .map_err(|e| Error::Model(format!("{} request failed: {e}", self.id)))?;
+            .map_err(|e| Error::Connection(format!("{} request failed: {e}", self.id)))?;
         if !resp.status().is_success() {
             return Err(error_for_status(&self.id, resp).await);
         }
@@ -413,7 +413,9 @@ impl Mapper for OpenAiMapper {
             self.finish(&mut out);
             Ok(out)
         } else {
-            Err(Error::Model("stream ended before a finish_reason".into()))
+            Err(Error::Connection(
+                "stream ended before a finish_reason".into(),
+            ))
         }
     }
 }

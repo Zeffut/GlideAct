@@ -10,6 +10,17 @@ use serde::{Deserialize, Serialize};
 #[async_trait]
 pub trait Perception: Send + Sync {
     async fn observe(&self, opts: ObserveOptions) -> Result<Observation>;
+
+    /// What does not show on the screen but matters to a request, such as the
+    /// date and time.
+    fn surroundings(&self) -> Option<String> {
+        None
+    }
+
+    /// Name of the app that opens web links, if known.
+    fn default_browser(&self) -> Option<String> {
+        None
+    }
 }
 
 /// How fast synthetic input is played. Mirrors the "action speed" setting.

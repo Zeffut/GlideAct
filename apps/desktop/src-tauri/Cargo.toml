@@ -32,4 +32,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }

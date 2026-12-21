@@ -5,7 +5,7 @@
 //! audio callback downmixes to mono, resamples to 16 kHz and sends 20 ms frames
 //! through a tokio unbounded channel (non-blocking, safe from the audio thread).
 
-use crate::audio::{downmix, rms, Framer, LinearResampler, SAMPLE_RATE};
+use crate::audio::{downmix, rms, Framer, Resampler, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use glide_core::{Error, Result};
@@ -149,7 +149,7 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
-    let mut resampler = LinearResampler::new(config.sample_rate, SAMPLE_RATE);
+    let mut resampler = Resampler::new(config.sample_rate, SAMPLE_RATE);
     let mut framer = Framer::new();
     let (mut converted, mut mono, mut resampled) = (Vec::new(), Vec::new(), Vec::new());
     device

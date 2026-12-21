@@ -33,7 +33,7 @@ pub fn key_names(cfg: &Config) -> Vec<String> {
     let mut v: Vec<String> = [
         cfg.planner.api_key_env.clone(),
         Some(cfg.fast.api_key_env.clone()),
-        cfg.voice.stt.api_key_env.clone(),
+        cfg.voice.stt.key_name().map(String::from),
     ]
     .into_iter()
     .flatten()

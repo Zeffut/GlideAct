@@ -19,6 +19,8 @@ pub enum Phase {
     Deciding,
     Thinking,
     Acting,
+    /// Done with what is clear so far: waiting for the user to finish talking.
+    Listening,
 }
 
 /// Timings of one agent step, all in milliseconds.
@@ -32,6 +34,35 @@ pub struct StepMetrics {
     pub model_ms: u64,
     pub act_ms: u64,
     pub actions: u32,
+}
+
+/// How to draw a [`Mark`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkShape {
+    /// A ring around the thing.
+    Circle,
+    /// An arrow pointing at it.
+    Arrow,
+    /// A pin on it.
+    Marker,
+    /// A frame around an area.
+    Box,
+}
+
+/// Something drawn over the user's screen to show them where a thing is.
+/// The rectangle is in screen points, like element frames; it fades by itself
+/// and lets clicks through.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub shape: MarkShape,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub seconds: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +99,14 @@ pub enum AgentEvent {
     Question {
         question: String,
     },
+    /// The user corrected this often enough: it is now followed on its own.
+    /// Draw on the screen for the user (`point_out`).
+    PointOut {
+        mark: Mark,
+    },
+    PreferenceLearned {
+        rule: String,
+    },
     Metrics {
         metrics: StepMetrics,
     },
@@ -75,6 +114,9 @@ pub enum AgentEvent {
         summary: String,
         steps: u32,
         elapsed_ms: u64,
+        /// The user is finished altogether: stop listening.
+        #[serde(default)]
+        hang_up: bool,
     },
     Failed {
         error: String,
@@ -93,6 +135,13 @@ pub enum UserCommand {
     /// New instruction while the task runs ("actually, use Gmail").
     Redirect {
         text: String,
+    },
+    /// What the user is saying, while they say it. `done: false`: the words
+    /// so far (possibly none yet), more will come; `done: true`: the complete
+    /// utterance (empty when nothing usable was heard).
+    Speech {
+        text: String,
+        done: bool,
     },
     /// Answer to an [`AgentEvent::Question`].
     Answer {

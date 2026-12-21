@@ -13,8 +13,15 @@
 //! `partial_interval_ms` in the background and emitted as
 //! [`VoiceEvent::Partial`]. At most one partial request is in flight; results
 //! for an utterance that already ended are discarded.
+//!
+//! Hands-free, the final transcription starts at the first short silence
+//! instead of waiting for the one that ends the utterance. If the user goes
+//! on talking it is dropped, otherwise it is ready when the utterance ends.
 
 use crate::audio::{frames_for_ms, rms, FRAME_LEN, SAMPLE_RATE};
+
+/// Extra silence before ending an utterance that sounds cut short.
+const UNFINISHED_EXTRA_MS: u64 = 900;
 use crate::stt::{clean_transcript, SpeechToText};
 use crate::vad::{Vad, VadConfig, VadOutput};
 use crate::wav::encode_wav;
@@ -92,6 +99,12 @@ impl SessionOptions {
             mode,
             vad: VadConfig::from_voice(cfg),
             language: (!lang.is_empty()).then(|| lang.to_string()),
+            // On this Mac a partial costs nothing but time, and the sooner the
+            // first words are known, the sooner the agent starts on them.
+            partial_interval_ms: match cfg.stt.engine {
+                glide_core::config::SttEngine::Local => 400,
+                glide_core::config::SttEngine::Api => 700,
+            },
             ..Self::default()
         }
     }
@@ -218,6 +231,24 @@ struct Utterance {
     samples: Vec<f32>,
     last_partial_launch: usize,
     last_partial_text: Option<String>,
+    /// Transcription started at a silence, and the number of samples it covers.
+    early: Option<(usize, JoinHandle<glide_core::Result<String>>)>,
+}
+
+impl Drop for Utterance {
+    fn drop(&mut self) {
+        if let Some((_, t)) = self.early.take() {
+            t.abort();
+        }
+    }
+}
+
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct Core {
@@ -286,14 +317,22 @@ impl Core {
             Mode::HandsFree => match self.vad.push(&frame) {
                 VadOutput::Silence => {}
                 VadOutput::Start { audio } => {
+                    tracing::debug!("voice: speech started");
                     if self.utt.is_none() {
                         self.start_utterance(audio).await;
                     }
                 }
-                VadOutput::Speech => self.append(&frame).await,
+                VadOutput::Speech => {
+                    self.append(&frame).await;
+                    self.maybe_early_final();
+                }
                 VadOutput::End {
                     trailing_silence_frames,
                 } => {
+                    tracing::debug!(
+                        silence_ms = trailing_silence_frames as u64 * crate::audio::FRAME_MS as u64,
+                        "voice: speech ended"
+                    );
                     if let Some(u) = self.utt.as_mut() {
                         // Frames appended as speech include trailing - 1 silent ones.
                         let keep = frames_for_ms(self.opts.keep_trailing_silence_ms);
@@ -322,6 +361,7 @@ impl Core {
     async fn start_utterance(&mut self, initial: Vec<f32>) {
         let id = self.next_id;
         self.next_id += 1;
+        self.vad.set_end_ms(self.opts.vad.end_ms);
         let mut samples = Vec::with_capacity(SAMPLE_RATE as usize * 5);
         samples.extend_from_slice(&initial);
         self.utt = Some(Utterance {
@@ -329,6 +369,7 @@ impl Core {
             samples,
             last_partial_launch: 0,
             last_partial_text: None,
+            early: None,
         });
         self.emit(VoiceEvent::SpeechStarted).await;
         self.maybe_partial();
@@ -349,7 +390,8 @@ impl Core {
     fn maybe_partial(&mut self) {
         let interval = Self::samples_for_ms(self.opts.partial_interval_ms);
         let Some(u) = self.utt.as_mut() else { return };
-        if interval == 0 || u.samples.len() < u.last_partial_launch + interval {
+        let final_started = u.early.is_some();
+        if interval == 0 || final_started || u.samples.len() < u.last_partial_launch + interval {
             return;
         }
         if self.partial_task.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -362,21 +404,60 @@ impl Core {
             self.results_tx.clone(),
             self.opts.language.clone(),
         );
+        let audio_ms = u.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
         self.partial_task = Some(tokio::spawn(async move {
-            let text = stt.transcribe(wav, lang.as_deref()).await;
+            let t = std::time::Instant::now();
+            let text = stt.transcribe_partial(wav, lang.as_deref()).await;
+            let ms = t.elapsed().as_millis() as u64;
+            match &text {
+                Ok(text) => tracing::debug!(audio_ms, ms, "voice: partial {text:?}"),
+                Err(e) => tracing::debug!(audio_ms, ms, "voice: partial failed: {e}"),
+            }
             let _ = tx.send(SttResult::Partial { id, text });
         }));
     }
 
+    /// Start the final transcription as soon as the audio it would get is
+    /// complete, without waiting for the end of the silence.
+    fn maybe_early_final(&mut self) {
+        let silent = self.vad.silent_frames();
+        let least = Self::samples_for_ms(self.opts.min_utterance_ms);
+        let Some(u) = self.utt.as_mut() else { return };
+        if silent == 0 {
+            if let Some((_, t)) = u.early.take() {
+                t.abort();
+            }
+        }
+        let keep = frames_for_ms(self.opts.keep_trailing_silence_ms).max(1);
+        if silent != keep || u.samples.len() < least {
+            return;
+        }
+        if let Some(t) = self.partial_task.take() {
+            t.abort();
+        }
+        let wav = encode_wav(&u.samples, SAMPLE_RATE);
+        let (stt, lang) = (self.stt.clone(), self.opts.language.clone());
+        let task = tokio::spawn(async move { stt.transcribe(wav, lang.as_deref()).await });
+        u.early = Some((u.samples.len(), task));
+    }
+
     async fn finalize(&mut self) {
-        let Some(u) = self.utt.take() else { return };
+        let Some(mut u) = self.utt.take() else { return };
         if let Some(t) = self.partial_task.take() {
             t.abort();
         }
         if u.samples.len() < Self::samples_for_ms(self.opts.min_utterance_ms) {
+            tracing::debug!("voice: too short to be speech");
             self.emit(VoiceEvent::NoSpeech).await;
             return;
         }
+        let early = u.early.take().and_then(|(len, task)| {
+            if len == u.samples.len() {
+                return Some(AbortOnDrop(task));
+            }
+            task.abort();
+            None
+        });
         let wav = encode_wav(&u.samples, SAMPLE_RATE);
         let (stt, tx, lang) = (
             self.stt.clone(),
@@ -385,8 +466,23 @@ impl Core {
         );
         self.pending_finals += 1;
         self.final_tasks.retain(|t| !t.is_finished());
+        let audio_ms = u.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
         self.final_tasks.push(tokio::spawn(async move {
-            let text = stt.transcribe(wav, lang.as_deref()).await;
+            let t = std::time::Instant::now();
+            let early_used = early.is_some();
+            let ready = match early {
+                Some(mut t) => (&mut t.0).await.ok(),
+                None => None,
+            };
+            let text = match ready {
+                Some(Ok(text)) => Ok(text),
+                _ => stt.transcribe(wav, lang.as_deref()).await,
+            };
+            let ms = t.elapsed().as_millis() as u64;
+            match &text {
+                Ok(text) => tracing::info!(audio_ms, ms, early_used, "voice: final {text:?}"),
+                Err(e) => tracing::warn!(audio_ms, ms, "voice: final failed: {e}"),
+            }
             let _ = tx.send(SttResult::Final { text });
         }));
     }
@@ -401,6 +497,17 @@ impl Core {
                     Ok(t) => {
                         if let Some(t) = clean_transcript(&t) {
                             if u.last_partial_text.as_deref() != Some(t.as_str()) {
+                                // "Va sur le Discord de…" — a pause there is
+                                // the user thinking, not the end.
+                                let base = self.opts.vad.end_ms;
+                                let unfinished = crate::sounds_unfinished(&t);
+                                if unfinished {
+                                    tracing::debug!("voice: sounds unfinished, waiting longer");
+                                }
+                                self.vad.set_end_ms(match unfinished {
+                                    true => base + UNFINISHED_EXTRA_MS,
+                                    false => base,
+                                });
                                 u.last_partial_text = Some(t.clone());
                                 self.emit(VoiceEvent::Partial { text: t }).await;
                             }
@@ -414,7 +521,10 @@ impl Core {
                 let ev = match text {
                     Ok(t) => match clean_transcript(&t) {
                         Some(text) => VoiceEvent::Final { text },
-                        None => VoiceEvent::NoSpeech,
+                        None => {
+                            tracing::info!("voice: dropped as noise or hallucination: {t:?}");
+                            VoiceEvent::NoSpeech
+                        }
                     },
                     Err(e) => VoiceEvent::Error(e.to_string()),
                 };
@@ -637,6 +747,70 @@ mod tests {
             .iter()
             .any(|e| matches!(e, VoiceEvent::Partial { .. })));
         assert_eq!(evs.last(), Some(&VoiceEvent::Stopped));
+    }
+
+    /// A one-second pause: the end of a sentence, or the user thinking of
+    /// what comes next ("va sur le Discord de Celeste SMP, … et dis-moi").
+    async fn finals_around_a_pause(heard: &'static str) -> usize {
+        let stt = FakeStt::new(move |_, _| Ok(heard.into()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (_s, events) = VoiceSession::with_source(rx, opts(Mode::HandsFree), stt);
+        let collector = tokio::spawn(collect(events));
+        feed(&tx, 0.0, 20).await;
+        feed(&tx, 0.5, 60).await;
+        feed(&tx, 0.0, 50).await; // 1 s
+        feed(&tx, 0.5, 50).await;
+        feed(&tx, 0.0, 100).await;
+        drop(tx);
+        let evs = collector.await.unwrap();
+        evs.iter()
+            .filter(|e| matches!(e, VoiceEvent::Final { .. }))
+            .count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_longer_when_the_sentence_is_cut_short() {
+        assert_eq!(
+            finals_around_a_pause("va sur le Discord de Celeste SMP,").await,
+            1
+        );
+        assert_eq!(finals_around_a_pause("ouvre Safari.").await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_is_ready_when_the_silence_ends() {
+        // 300 ms per transcription, less than the 400 ms of silence left.
+        let stt = FakeStt::with_delay(
+            |_, n| Ok(format!("phrase {n}")),
+            |_| Duration::from_millis(300),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let o = SessionOptions {
+            partial_interval_ms: 0,
+            ..opts(Mode::HandsFree)
+        };
+        let (_s, mut events) = VoiceSession::with_source(rx, o, stt.clone());
+        feed(&tx, 0.5, 30).await;
+        feed(&tx, 0.0, 15).await; // a pause, long enough to start on
+        feed(&tx, 0.5, 30).await; // but the user goes on
+        let quiet = tokio::time::Instant::now();
+        feed(&tx, 0.0, 30).await;
+        let text = loop {
+            match events.recv().await {
+                Some(VoiceEvent::Final { text }) => break text,
+                Some(VoiceEvent::Stopped) | None => panic!("no transcript"),
+                _ => {}
+            }
+        };
+        assert!(
+            quiet.elapsed() <= Duration::from_millis(620),
+            "{:?}",
+            quiet.elapsed()
+        );
+        // The pause kept its full length, the end only its first 200 ms.
+        let whole = (30 + 15 + 30 + 10) * FRAME_LEN;
+        assert_eq!(text, format!("phrase {whole}"));
+        assert_eq!(stt.calls().len(), 2, "one for the pause, one for the end");
     }
 
     #[tokio::test(start_paused = true)]
