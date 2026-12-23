@@ -1,0 +1,28 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Banc tacos</title><script src="commun.js"></script>
+<!-- Built like a delivery site: buttons that all have the same name and come before the text of their row, a sheet over the page, a cart button that first leads to what is missing. -->
+<style>body{font:16px sans-serif;margin:0}header{padding:12px 40px;display:flex;gap:20px}header input{width:500px;font-size:16px}#vue{padding:0 40px 300px}.cartes{display:grid;grid-template-columns:1fr 1fr;gap:20px}.carte{position:relative;border:1px solid #ccc;padding:16px;height:110px}.carte a{display:block;height:100%;color:inherit;text-decoration:none}.carte button{position:absolute;right:12px;bottom:12px}
+#fond{display:none;position:fixed;inset:0;background:#0008;z-index:5}#fiche{position:absolute;top:30px;bottom:0;left:15%;right:15%;background:#fff;display:flex;flex-direction:column}#corps{flex:1;overflow:auto;padding:0 24px}
+.opt{position:relative;height:68px;border-bottom:1px solid #eee}.opt .n{position:absolute;right:0;top:16px;display:flex;gap:8px;align-items:center}.opt .t{position:absolute;left:0;top:14px}button{font-size:16px;min-width:32px;height:32px}#aj{margin:14px 24px;height:52px}</style>
+<header><b>Vite Livré</b><input id="q" role="combobox" aria-label="Search Vite Livré" value="tacos"><span id="panier" role="status">0 carts</span></header><main id="vue"></main>
+<div id="fond"><div id="fiche" role="dialog" aria-modal="true" tabindex="-1"><div id="corps"></div><button id="aj"></button></div></div>
+<script>
+const restos=["Tacos Boss","O'Tacos (Torcy)","Tacos District","O'Tacos (Montévrain)","Chicken Street"];
+const plats=[["Otacos M à composer",9.2,1],["Otacos L à composer",11.7,2],["Otacos XL à composer",14.7,3]];
+const viandes=["Poulet nature","Tenders","Poulet mariné","Cordon bleu","Nuggets de poulet","Merguez de bœuf","Falafels","Crispy Végé"],sauces=["Algérienne","Andalouse","Biggy","Blanche","Burger","Harissa","Samouraï"];
+let resto="",plat,choix,groupes;
+const el=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
+q.onkeydown=ev=>{if(ev.key=="Enter")cherche()};
+function cherche(){resto="";const m=q.value.toLowerCase().normalize("NFD").replace(/[^a-z]/g,"");const l=restos.filter(r=>m=="tacos"||r.toLowerCase().normalize("NFD").replace(/[^a-z]/g,"").includes(m));
+ vue.replaceChildren(el("h2",{textContent:`${l.length} results for “${q.value}”`}),el("div",{className:"cartes"},...l.map(r=>el("div",{className:"carte"},el("a",{href:"#",textContent:r+" 4.5 • 20 min",onclick:()=>{magasin(r);return false}})))))}
+function magasin(r){resto=r;vue.replaceChildren(el("h1",{textContent:r}));for(const s of["Featured items","Picked for you"])vue.append(el("h2",{textContent:s}),el("div",{className:"cartes"},...plats.map(p=>el("div",{className:"carte"},el("a",{href:"#",textContent:`${p[0]} €${p[1].toFixed(2)} Le véritable ${p[0]}, ${p[2]} protéine(s), sauces au choix, frites`,onclick:()=>{ouvre(p);return false}}),el("button",{textContent:"+",ariaLabel:"Quick Add",onclick:()=>ouvre(p)})))))}
+function ouvre(p){plat=p;groupes=[["Choisis tes protéines",p[2],p[2],viandes],["Choisis tes sauces",1,2,sauces],["Avec ou sans frites ?",1,1,["Frites","Sans frites"]]];choix=groupes.map(()=>({}));setTimeout(()=>{fond.style.display="block";dessine();fiche.focus();corps.scrollTop=0},400)}
+const total=c=>Object.values(c).reduce((a,b)=>a+b,0);
+function dessine(){const y=corps.scrollTop;corps.replaceChildren(el("button",{textContent:"✕",ariaLabel:"Close",onclick:()=>fond.style.display="none"}),el("h1",{textContent:plat[0]}),el("p",{textContent:"€"+plat[1].toFixed(2)}));
+ groupes.forEach(([n,min,max,o],i)=>{corps.append(el("h3",{textContent:n,id:"g"+i}),el("p",{textContent:min==max?`Choose ${max}`:`Choose between ${min} and ${max}`}));
+  for(const x of o){const k=choix[i][x]||0,plein=total(choix[i])>=max;const n=el("div",{className:"n"});if(k)n.append(el("button",{textContent:"−",ariaLabel:"Decrement",onclick:()=>{choix[i][x]--;if(!choix[i][x])delete choix[i][x];dessine()}}),el("span",{textContent:k}));
+   n.append(el("button",{textContent:"+",ariaLabel:"Increment",disabled:plein,onclick:()=>{choix[i][x]=k+1;dessine()}}));corps.append(el("div",{className:"opt"},n,el("span",{className:"t",textContent:x})))}});
+ aj.textContent=`Add 1 to order • €${plat[1].toFixed(2)}`;corps.scrollTop=y}
+aj.onclick=()=>{const i=groupes.findIndex(([,min],i)=>total(choix[i])<min);if(i>=0){document.getElementById("g"+i).scrollIntoView();return}
+ note("panier",{resto,plat:plat[0],viandes:choix[0],sauces:choix[1],frites:choix[2]});panier.textContent="1 cart";fond.style.display="none"};
+cherche();
+</script></html>

@@ -18,22 +18,28 @@
 mod browser;
 pub mod fastpath;
 pub mod prompt;
+mod reflex;
 
-use crate::action::{Action, Target};
+use crate::action::{Action, MouseButton, Target};
 use crate::config::{Config, ScreenshotPolicy};
 use crate::events::{AgentEvent, Phase, Route, StepMetrics, UserCommand};
 use crate::judge::FastJudge;
 use crate::model::{ChatMessage, ContentPart, LanguageModel, ModelEvent, ModelRequest, Role};
-use crate::observation::{ElementId, Observation, ObserveOptions};
+use crate::observation::{ElementId, Observation, ObserveOptions, UiElement};
 use crate::platform::{Actuator, Perception};
 use crate::preferences::{letters, Noted, Preference, PreferenceStore};
+use crate::purchase;
 use crate::safety::{SafetyGate, Verdict};
-use crate::tools::{mark_from, parse_tool_call, tool_specs, LOOK, POINT_OUT};
+use crate::tools::{
+    mark_from, parse_tool_call, target_from, tool_specs, wrong_id, CLEAR_MARKS, LOOK, POINT_OUT,
+    REMEMBER,
+};
 use crate::vault::Vault;
 use crate::{Error, Result};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -43,6 +49,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Marker that prefixes observation text so older ones can be elided from history.
 const SCREEN_MARKER: &str = "<screen>";
+/// Steps left to the model to ask the user, once over the step limit.
+const LIMIT_GRACE: u32 = 3;
 /// Pause between two looks at a screen that is settling.
 const SETTLE_POLL: Duration = Duration::from_millis(20);
 /// How long a finished task can still matter to the next request ("do the same
@@ -60,7 +68,17 @@ const MAX_LIMIT_WAIT: Duration = Duration::from_secs(65);
 const LISTEN_PATIENCE: Duration = Duration::from_secs(8);
 /// Once new words arrive, how long to gather more before the next turn: one
 /// turn per word would cost much and help little.
-const LISTEN_GATHER: Duration = Duration::from_millis(400);
+const LISTEN_GATHER: Duration = Duration::from_millis(250);
+/// When the last turn found nothing to do, how many more words are worth
+/// another one while the user goes on talking.
+const WORTH_A_LOOK: usize = 3;
+/// How long the planner's instructions stay in its provider's cache, nearly.
+const CACHE_KEPT: Duration = Duration::from_secs(270);
+/// How long an action planned on a pause waits for the end of the sentence.
+const PAUSE_PATIENCE: Duration = Duration::from_secs(3);
+/// How young a request to the planner must be to drop it only because it was
+/// told that the user was still talking.
+const WORTH_ASKING_ANEW: Duration = Duration::from_millis(700);
 
 pub struct Agent {
     planner: Arc<dyn LanguageModel>,
@@ -79,10 +97,20 @@ pub struct Agent {
     /// Card numbers, codes and passwords the user dictated, kept out of the
     /// model's sight: it gets `[secret:…]` tags instead.
     vault: Mutex<Vault>,
+    /// Marks drawn with `point_out` still on the user's screen: their labels.
+    marks: Mutex<Vec<String>>,
+    /// Names on the last screen seen.
+    on_screen: Mutex<Vec<String>>,
+    /// When the planner was last sent its instructions.
+    asked: Mutex<Option<Instant>>,
 }
 
 struct Previous {
     goal: String,
+    /// What else the user said during it: answers, details, corrections.
+    said: Vec<String>,
+    /// Its only action, when "encore" may do it again (a scroll, an arrow key).
+    repeat: Option<Action>,
     outcome: String,
     /// What the task opened, to close if the user drops it afterwards.
     opened: Vec<String>,
@@ -128,7 +156,18 @@ impl Agent {
             previous: Mutex::default(),
             opened_earlier: Mutex::default(),
             vault: Mutex::default(),
+            marks: Mutex::default(),
+            on_screen: Mutex::default(),
+            asked: Mutex::default(),
         }
+    }
+
+    /// Names on the last screen seen, which the user may say next.
+    pub fn words_on_screen(&self) -> Vec<String> {
+        self.on_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Remember what the user corrects more than once.
@@ -141,9 +180,68 @@ impl Agent {
     /// the user has finished speaking or typing.
     pub fn warm_up(&self) {
         let planner = self.planner.clone();
-        tokio::spawn(async move { planner.warm_up().await });
+        // The instructions are half of what the first turn has to read: have
+        // them in the provider's cache, which forgets them after five minutes.
+        let stale = {
+            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = asked.is_none_or(|t| t.elapsed() > CACHE_KEPT);
+            if stale {
+                *asked = Some(Instant::now());
+            }
+            stale
+        };
+        let request = stale.then(|| {
+            let preferences = self.known_preferences();
+            let browser = self.perception.default_browser();
+            self.instructions(browser.as_deref(), &preferences)
+        });
+        tokio::spawn(async move {
+            planner.warm_up().await;
+            let Some(mut request) = request else { return };
+            request.max_tokens = 1;
+            request.messages.push(ChatMessage {
+                role: Role::User,
+                content: vec![ContentPart::Text { text: "-".into() }],
+            });
+            if let Ok(mut answer) = planner.stream(request).await {
+                // Read by now, and so kept: the answer itself is of no use.
+                let _ = answer.next().await;
+            }
+        });
         if let Some(judge) = self.judge.clone() {
             tokio::spawn(async move { judge.warm_up().await });
+        }
+    }
+
+    fn known_preferences(&self) -> Vec<Preference> {
+        match self.preferences.as_ref().map(PreferenceStore::load) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                tracing::warn!("preferences ignored: {e}");
+                Vec::new()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn just_asked(&self) {
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    fn can_see(&self) -> bool {
+        self.planner.supports_vision() && self.cfg.agent.screenshots != ScreenshotPolicy::Never
+    }
+
+    /// What every request to the planner starts with.
+    fn instructions(&self, browser: Option<&str>, preferences: &[Preference]) -> ModelRequest {
+        let mut tools = tool_specs();
+        tools.retain(|t| t.name != LOOK || self.can_see());
+        ModelRequest {
+            system: prompt::system_prompt(&self.cfg.agent, browser, preferences),
+            messages: Vec::new(),
+            tools,
+            max_tokens: self.cfg.planner.max_tokens,
+            temperature: None,
         }
     }
 
@@ -164,9 +262,10 @@ impl Agent {
 
     fn conceal_command(&self, cmd: UserCommand) -> UserCommand {
         match cmd {
-            UserCommand::Speech { text, done } => UserCommand::Speech {
+            UserCommand::Speech { text, done, pause } => UserCommand::Speech {
                 text: self.conceal(&text),
                 done,
+                pause,
             },
             UserCommand::Redirect { text } => UserCommand::Redirect {
                 text: self.conceal(&text),
@@ -178,6 +277,21 @@ impl Agent {
         }
     }
 
+    /// The only action of the last request, if it was a minute ago at most
+    /// and "encore" can do it again.
+    fn last_repeatable(&self) -> Option<Action> {
+        let previous = self.previous.lock().unwrap_or_else(|e| e.into_inner());
+        let last = previous.back()?;
+        (last.ended.elapsed() < AGAIN_WITHIN)
+            .then(|| last.repeat.clone())
+            .flatten()
+    }
+
+    /// The user took the marks off the screen themselves.
+    pub fn marks_cleared(&self) {
+        self.marks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// Forget the secrets the user dictated.
     pub fn forget_secrets(&self) {
         self.vault.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -185,7 +299,7 @@ impl Agent {
 
     /// Start a task in the background.
     pub fn start(self: &Arc<Self>, goal: impl Into<String>) -> TaskHandle {
-        self.spawn(goal.into(), false)
+        self.spawn(goal.into(), None)
     }
 
     /// Start a task on the first words of a request the user is still saying.
@@ -193,10 +307,17 @@ impl Agent {
     /// [`UserCommand::Speech`]: the task does what is already clear and waits
     /// for the rest instead of finishing.
     pub fn start_listening(self: &Arc<Self>, first_words: impl Into<String>) -> TaskHandle {
-        self.spawn(first_words.into(), true)
+        self.spawn(first_words.into(), Some(false))
     }
 
-    fn spawn(self: &Arc<Self>, goal: String, listening: bool) -> TaskHandle {
+    /// The same when the user has just gone quiet: `words` are most likely the
+    /// whole request, to be confirmed by the `done` that follows.
+    pub fn start_at_pause(self: &Arc<Self>, words: impl Into<String>) -> TaskHandle {
+        self.spawn(words.into(), Some(true))
+    }
+
+    /// `listening`: the user may still be talking, and whether they paused.
+    fn spawn(self: &Arc<Self>, goal: String, listening: Option<bool>) -> TaskHandle {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
@@ -204,8 +325,9 @@ impl Agent {
         let token = cancel.clone();
         let join = tokio::spawn(async move {
             let mut run = Run::new(&agent, goal, ev_tx, cmd_rx, token);
-            if listening {
+            if let Some(pause) = listening {
                 run.listening = true;
+                run.paused = pause;
                 run.live = true;
                 run.heard = run.goal.clone();
                 run.shown = run.goal.clone();
@@ -224,6 +346,8 @@ impl Agent {
 enum Exec {
     Executed,
     Declined,
+    /// Asked to confirm, the user said something that is neither yes nor no.
+    Unconfirmed,
     Blocked(String),
 }
 
@@ -261,11 +385,32 @@ struct Run<'a> {
     pending_user_text: Vec<String>,
     /// The user is talking right now.
     listening: bool,
+    /// They have just gone quiet: `heard` is most likely all they had to say.
+    paused: bool,
+    /// The planner acts on words heard at a pause, still to be confirmed.
+    on_trust: bool,
+    /// The sentence ended with nothing more than the planner had been given.
+    nothing_more: bool,
+    /// The planner was last told that the user was still talking: it may have
+    /// answered only that it waits.
+    told_talking: bool,
+    /// When the planner was last asked.
+    asked_at: Instant,
+    /// What the words just heard ask to open, to be done at once.
+    leap: Option<reflex::Leap>,
+    /// Looked for once per sentence.
+    leapt: bool,
+    /// Apps that can be opened, read when first needed.
+    apps: Option<Vec<String>>,
     /// The request itself is still being said: `goal` holds its first words.
     live: bool,
     /// Tabs and apps this task opened, so that it can close them if the user
     /// changes their mind.
     opened: Vec<String>,
+    /// What was clicked on the last screen shown to the model.
+    clicked: Vec<ElementId>,
+    /// What the last action did, when it was not on the element it named.
+    instead: Option<String>,
     /// The screen before an app or URL was opened in the last turn, when the
     /// task ended without seeing the result.
     unseen_launch: Option<Observation>,
@@ -279,6 +424,21 @@ struct Run<'a> {
     shown: String,
     /// Everything the user said during this task, the request first.
     said: Vec<String>,
+    /// The model's latest note on what it is doing.
+    last_note: String,
+    /// The actions carried out, as the model gave them.
+    performed: Vec<Action>,
+    /// The last question asked, until something is done with its answer.
+    unanswered: Option<String>,
+    /// How many times it was asked again after talk that did not answer it.
+    asked_again: u32,
+    /// The model saw nothing to do in what the user is saying: wait for the
+    /// end of the sentence rather than show it each new word.
+    hold_partials: bool,
+    /// Steps allowed before the agent must check with the user…
+    limit: u32,
+    /// …which it was told to do.
+    over_limit: bool,
     /// Corrections already counted: message of `said` and rule.
     noted: Vec<(usize, String)>,
     /// As they were when the task started.
@@ -286,6 +446,10 @@ struct Run<'a> {
     default_browser: Option<String>,
     /// What the user refused, with how often it was tried again since.
     declined: Vec<(String, u32)>,
+    /// Orders and payments tried since the user last spoke: site and button.
+    bought: Vec<(String, String)>,
+    /// Told to go on after a noise, and nothing done since.
+    resumed: bool,
     next_request_id: u64,
     /// Element the agent last clicked or typed into on the current screen: it
     /// has the focus, whatever the observation made before that says.
@@ -300,20 +464,22 @@ impl<'a> Run<'a> {
         commands: mpsc::UnboundedReceiver<UserCommand>,
         cancel: CancellationToken,
     ) -> Self {
-        let preferences = match agent.preferences.as_ref().map(PreferenceStore::load) {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => {
-                tracing::warn!("preferences ignored: {e}");
-                Vec::new()
-            }
-            None => Vec::new(),
-        };
+        let preferences = agent.known_preferences();
         let goal = agent.conceal(&goal);
         Self {
             agent,
             said: vec![goal.clone()],
+            last_note: String::new(),
+            performed: Vec::new(),
+            unanswered: None,
+            asked_again: 0,
+            hold_partials: false,
+            limit: agent.cfg.agent.max_steps,
+            over_limit: false,
             noted: Vec::new(),
             declined: Vec::new(),
+            bought: Vec::new(),
+            resumed: false,
             preferences,
             default_browser: agent.perception.default_browser(),
             goal,
@@ -325,8 +491,18 @@ impl<'a> Run<'a> {
             history: Vec::new(),
             pending_user_text: Vec::new(),
             listening: false,
+            paused: false,
+            on_trust: false,
+            nothing_more: false,
+            told_talking: false,
+            asked_at: Instant::now(),
+            leap: None,
+            leapt: false,
+            apps: None,
             live: false,
             opened: Vec::new(),
+            clicked: Vec::new(),
+            instead: None,
             unseen_launch: None,
             hang_up: false,
             shot_withheld: false,
@@ -352,9 +528,25 @@ impl<'a> Run<'a> {
         };
         let elapsed_ms = self.started.elapsed().as_millis() as u64;
         let outcome = match &result {
+            // Nothing to say, as after a quick scroll: the planner still needs
+            // to know what was done.
+            Ok(summary) if summary.is_empty() && !self.history.is_empty() => {
+                let last = self.history.len().saturating_sub(3);
+                format!("done, nothing said: {}", self.history[last..].join("; "))
+            }
             Ok(summary) => summary.clone(),
             Err(Error::Cancelled) => "stopped by the user".into(),
             Err(e) => format!("failed: {e}"),
+        };
+        // Where it was, for a task that ended without its own summary.
+        let outcome = match (&result, self.last_note.is_empty()) {
+            (Err(_), false) => format!("{outcome} (its last note: {})", self.last_note),
+            _ => outcome,
+        };
+        // Still waiting for an answer: the next request may well be it.
+        let outcome = match &self.unanswered {
+            Some(q) => format!("{outcome}; not finished, its question had no answer yet: {q}"),
+            None => outcome,
         };
         {
             let mut previous = self
@@ -375,6 +567,11 @@ impl<'a> Run<'a> {
             }
             previous.push_back(Previous {
                 goal: self.goal.clone(),
+                said: self.said.iter().skip(1).cloned().collect(),
+                repeat: match (&result, self.performed.as_slice()) {
+                    (Ok(_), [only]) if repeatable(only) => Some(only.clone()),
+                    _ => None,
+                },
                 outcome,
                 opened: self.opened.clone(),
                 ended: Instant::now(),
@@ -438,10 +635,31 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// The next step is the last one allowed. A long task may be going round
+    /// in circles: rather than stop dead and lose its place, the model is told
+    /// to check with the user, and given a few steps to do it.
+    fn check_in_if_due(&mut self) {
+        if self.over_limit || self.step + 1 < self.limit {
+            return;
+        }
+        self.over_limit = true;
+        self.limit += LIMIT_GRACE;
+        tracing::info!(step = self.step, "step limit reached: asking the user");
+        self.pending_user_text.push(format!(
+            "(From GlideAct: that is {} steps. Unless your very next action finishes the task, call ask_user now: say in one sentence where you are and what is in the way, and ask whether to go on.)",
+            self.step
+        ));
+    }
+
     /// Take in what the user said mid-task.
     fn hear(&mut self, text: String) {
+        // They are in the loop: the task gets a new allowance of steps.
+        self.over_limit = false;
+        self.limit = self.limit.max(self.step + self.cfg().agent.max_steps);
         // A new instruction can make a refused action welcome again.
         self.declined.clear();
+        self.bought.clear();
+        self.hold_partials = false;
         self.said.push(text.clone());
         self.pending_user_text.push(format!("User update: {text}"));
     }
@@ -449,14 +667,18 @@ impl<'a> Run<'a> {
     /// Take in [`UserCommand::Speech`]. Returns whether it changes what the
     /// planner was told, rather than adding to it: then the actions it planned
     /// should not run.
-    fn speech(&mut self, text: String, done: bool) -> bool {
+    fn speech(&mut self, text: String, done: bool, pause: bool) -> bool {
         let text = text.trim().to_string();
         match done {
             true => tracing::info!(live = self.live, "speech ended: {text:?}"),
-            false => tracing::debug!("speech so far: {text:?}"),
+            false => tracing::debug!(pause, "speech so far: {text:?}"),
         }
         if !done {
             self.listening = true;
+            self.paused = pause && !text.is_empty();
+            if self.live && self.paused {
+                self.goal = text.clone();
+            }
             if text.is_empty() || words_equal(&text, &self.heard) {
                 return false;
             }
@@ -465,20 +687,41 @@ impl<'a> Run<'a> {
                 self.declined.clear();
             }
             self.heard = text;
+            self.find_leap(&self.heard.clone(), self.paused);
             return changed;
         }
         self.listening = false;
+        self.paused = false;
+        self.hold_partials = false;
         self.heard.clear();
         let shown = std::mem::take(&mut self.shown);
         if text.is_empty() {
+            if self.on_trust && !shown.is_empty() {
+                // The careful transcript found no words where the quick one,
+                // at the pause, had found some.
+                self.on_trust = false;
+                self.pending_user_text.push(format!(
+                    "\"{shown}\" was most likely only a noise, not said by the user: do \
+                     nothing more for it, and undo what you did for it."
+                ));
+                return true;
+            }
             return false;
         }
-        let changed = !extends(&shown, &text);
+        // The careful transcript often only spells a name otherwise ("Nanci",
+        // "Nancy"): nothing to start over for.
+        let same = same_words(&shown, &text);
+        self.nothing_more = !self.on_trust && same;
+        let changed = !same && !extends(&shown, &text);
+        if !same {
+            self.find_leap(&text, true);
+        }
+        self.leapt = false;
         if self.live {
             self.live = false;
             self.goal = text.clone();
             self.said[0] = text.clone();
-            if !words_equal(&shown, &text) {
+            if !same {
                 self.pending_user_text.push(format!(
                     "The user finished talking. Their whole request: {text}"
                 ));
@@ -490,8 +733,15 @@ impl<'a> Run<'a> {
             return true;
         }
         self.declined.clear();
+        self.bought.clear();
+        // An answer taken at a pause is there already.
+        if self.said.last().is_some_and(|s| same_words(s, &shown)) && self.said.len() > 1 {
+            self.said.pop();
+        }
         self.said.push(text.clone());
-        if !words_equal(&shown, &text) {
+        self.over_limit = false;
+        self.limit = self.limit.max(self.step + self.cfg().agent.max_steps);
+        if !same {
             self.pending_user_text
                 .push(format!("The user finished saying: {text}"));
         }
@@ -500,19 +750,30 @@ impl<'a> Run<'a> {
 
     /// Something the user said is not handled yet, or they are still talking.
     fn awaiting_user(&self) -> bool {
-        self.listening || self.heard != self.shown || !self.pending_user_text.is_empty()
+        self.listening
+            || self.heard != self.shown
+            || !self.pending_user_text.is_empty()
+            || self.leap.is_some()
     }
 
     /// The planner thinks it is done but the user is still talking: wait for
     /// their words. `Ok(true)`: there is more to do; `Ok(false)`: they ended
     /// without asking more, or went quiet for too long.
     async fn wait_for_more(&mut self) -> Result<bool> {
-        let new = |r: &Self| r.heard != r.shown || !r.pending_user_text.is_empty();
+        let count = |t: &str| word_keys(t).len();
+        let new = |r: &Self| {
+            let grown = || count(&r.heard) >= count(&r.shown) + WORTH_A_LOOK;
+            let held = r.hold_partials && r.listening && !r.paused && !grown();
+            (r.heard != r.shown && !held) || !r.pending_user_text.is_empty()
+        };
         let mut gathering: Option<Instant> = None;
         loop {
+            if self.leap.is_some() {
+                return Ok(true);
+            }
             if new(self) {
                 let since = *gathering.get_or_insert_with(Instant::now);
-                if !self.listening || since.elapsed() >= LISTEN_GATHER {
+                if !self.listening || self.paused || since.elapsed() >= LISTEN_GATHER {
                     return Ok(true);
                 }
             } else if !self.listening {
@@ -552,7 +813,7 @@ impl<'a> Run<'a> {
                 self.hear(text);
                 Ok(true)
             }
-            UserCommand::Speech { text, done } => Ok(self.speech(text, done)),
+            UserCommand::Speech { text, done, pause } => Ok(self.speech(text, done, pause)),
             UserCommand::Pause => {
                 self.emit(AgentEvent::Paused {
                     reason: "paused".into(),
@@ -561,6 +822,232 @@ impl<'a> Run<'a> {
             }
             UserCommand::Resume | UserCommand::Confirm { .. } => Ok(false),
         }
+    }
+
+    /// Words the planner should have had before it answered: the end of the
+    /// sentence, or all of it up to a pause.
+    fn has_news(&self) -> bool {
+        let same = same_words(&self.heard, &self.shown);
+        // Told that they were still talking, it would only answer that it waits.
+        let misled = self.told_talking && self.asked_at.elapsed() < WORTH_ASKING_ANEW;
+        let quiet = self.listening && self.paused && (!same || misled);
+        quiet || !self.pending_user_text.is_empty() || self.leap.is_some()
+    }
+
+    /// Look in what was heard for something to open at once.
+    fn find_leap(&mut self, words: &str, complete: bool) {
+        if self.leapt {
+            return;
+        }
+        let perception = self.agent.perception.clone();
+        let apps = self.apps.get_or_insert_with(|| perception.apps());
+        let Some(leap) = reflex::find(words, complete, apps) else {
+            return;
+        };
+        self.leapt = true;
+        // The user may want it opened elsewhere, or otherwise.
+        let name = letters(&leap.name);
+        let custom = self.cfg().agent.custom_instructions.clone();
+        let mut rules = self.preferences.iter().map(|p| p.rule.as_str());
+        let ruled = rules.any(|r| letters(r).contains(&name)) || letters(&custom).contains(&name);
+        // Open already in another window: the planner knows how to get there.
+        let elsewhere = matches!(leap.action, Action::OpenUrl { .. })
+            && (self.agent.perception.surroundings()).is_some_and(|s| letters(&s).contains(&name));
+        if !ruled && !elsewhere {
+            self.leap = Some(leap);
+        }
+    }
+
+    /// Open what the words asked for. `Some(only)`: done, and whether it was
+    /// all they asked.
+    async fn take_leap(&mut self, obs: &Observation) -> Result<Option<bool>> {
+        let Some(leap) = self.leap.take() else {
+            return Ok(None);
+        };
+        self.step += 1;
+        if reflex::already_there(&leap, obs) {
+            return Ok(None);
+        }
+        let done = self
+            .perform(&leap.action, obs, Route::FastPath, Some(0.0))
+            .await;
+        match done {
+            Ok(Exec::Executed) => {}
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            _ => return Ok(None),
+        }
+        tracing::info!("opened as soon as it was heard: {}", leap.name);
+        if let Action::OpenUrl { url } = &leap.action {
+            self.opened.push(match &self.default_browser {
+                Some(b) => format!("a tab with {url} in {b}"),
+                None => format!("a tab with {url}"),
+            });
+        }
+        Ok(Some(leap.only))
+    }
+
+    /// The same once the planner has a turn to read: with the new screen.
+    async fn leap_and_look(
+        &mut self,
+        obs: &mut Observation,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<()> {
+        let Some(name) = self.leap.as_ref().map(|l| l.name.clone()) else {
+            return Ok(());
+        };
+        if self.take_leap(obs).await?.is_none() {
+            return Ok(());
+        }
+        let mut new = self.observe_settled(obs, After::Launch).await?;
+        if let Some(app) = new_app(obs, &new) {
+            self.opened
+                .push(format!("the app {app}, which had no window before"));
+        }
+        if self.wants_screenshot(&new, false) {
+            self.add_screenshot(&mut new).await?;
+        }
+        if messages.len() <= 1 {
+            messages.clear();
+            messages.push(self.user_turn(Vec::new(), &new, None));
+        } else if let Some(mut last) = messages.pop() {
+            last.content.retain(|p| match p {
+                ContentPart::Text { text } => !of_the_screen(text),
+                ContentPart::Image { .. } => false,
+                _ => true,
+            });
+            let turn = self.user_turn(last.content, &new, Some((obs, false)));
+            messages.push(turn);
+        }
+        if let Some(turn) = messages.last_mut() {
+            turn.content.push(ContentPart::Text {
+                text: just_opened(&name),
+            });
+        }
+        *obs = new;
+        Ok(())
+    }
+
+    /// Before ending on words that are not confirmed yet: whether the user
+    /// really said nothing else. Otherwise the end of their sentence would
+    /// start the same task again.
+    async fn sentence_over(&mut self) -> Result<bool> {
+        while self.listening {
+            match tokio::time::timeout(PAUSE_PATIENCE, self.commands.recv()).await {
+                Ok(Some(cmd)) => {
+                    self.apply_command(cmd).await?;
+                }
+                Ok(None) => return Err(Error::Cancelled),
+                Err(_) => self.listening = false,
+            }
+        }
+        Ok(!self.awaiting_user())
+    }
+
+    /// Wait for the planner without going deaf. `None`: the user said
+    /// something that makes this answer useless.
+    async fn unless_news<T>(&mut self, answer: impl Future<Output = T>) -> Result<Option<T>> {
+        tokio::pin!(answer);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                biased;
+                a = &mut answer => return Ok(Some(a)),
+                cmd = self.commands.recv(), if open => match cmd {
+                    Some(cmd) => {
+                        self.apply_command(cmd).await?;
+                        if self.has_news() {
+                            return Ok(None);
+                        }
+                    }
+                    None => open = false,
+                },
+            }
+        }
+    }
+
+    /// Before an action planned on words heard at a pause: whether they were
+    /// the whole sentence. What only moves around does not wait to know, nor
+    /// does a click that can be undone, as long as the user stays quiet.
+    async fn trust_confirmed(&mut self, action: &Action, obs: &Observation) -> Result<bool> {
+        let harmless = matches!(
+            action,
+            Action::OpenApp { .. }
+                | Action::OpenUrl { .. }
+                | Action::FocusWindow { .. }
+                | Action::Scroll { .. }
+                | Action::Wait { .. }
+        );
+        if !self.on_trust || harmless {
+            return Ok(true);
+        }
+        let mut changed = self.drain_commands().await?;
+        let light = crate::safety::is_light_click(action, obs);
+        if light && !changed && self.listening && self.paused {
+            return Ok(true);
+        }
+        let deadline = tokio::time::Instant::now() + PAUSE_PATIENCE;
+        while !changed && self.listening && same_words(&self.heard, &self.shown) {
+            match tokio::time::timeout_at(deadline, self.commands.recv()).await {
+                Ok(Some(cmd)) => changed = self.apply_command(cmd).await?,
+                Ok(None) => return Err(Error::Cancelled),
+                Err(_) if !self.paused => return Ok(false),
+                // The voice side never said that the sentence ended.
+                Err(_) => {
+                    self.listening = false;
+                    self.paused = false;
+                }
+            }
+        }
+        let confirmed = !changed && !self.listening && self.pending_user_text.is_empty();
+        if confirmed {
+            self.on_trust = false;
+        }
+        Ok(confirmed)
+    }
+
+    /// What the user said since the planner was last told, for it to read.
+    /// `more`: this is not the start of the task.
+    fn news(&mut self, more: bool) -> String {
+        let mut text = String::new();
+        let heard_from_user = !self.pending_user_text.is_empty();
+        for u in self.pending_user_text.drain(..) {
+            text.push_str(&format!("{u}\n\n"));
+        }
+        // What to close if the user has just changed their mind.
+        if heard_from_user && !self.opened.is_empty() {
+            text.push_str(&format!(
+                "Opened by you during this task: {}\n\n",
+                self.opened.join("; ")
+            ));
+        }
+        self.on_trust = self.listening && self.paused;
+        self.told_talking = self.listening && !self.paused;
+        if !self.listening {
+            return text;
+        }
+        if self.heard != self.shown && !self.heard.is_empty() {
+            text.push_str(&match self.paused {
+                true => format!(
+                    "The user has just stopped talking. What they said, most likely complete: \
+                     {}\n\n",
+                    self.heard
+                ),
+                false => format!(
+                    "The user is still talking. What they said so far: {}\n\n",
+                    self.heard
+                ),
+            });
+            self.shown = self.heard.clone();
+        } else if more && !self.live && self.heard.is_empty() {
+            // Often a noise, or them talking to nobody.
+            text.push_str(
+                "A sound was heard, the user may be about to speak. \
+                 Meanwhile go on with their request.\n\n",
+            );
+        } else if more && !self.paused {
+            text.push_str("The user is still talking.\n\n");
+        }
+        text
     }
 
     /// Apply every command already queued. `Ok(true)`: the user changed what to do.
@@ -639,7 +1126,7 @@ impl<'a> Run<'a> {
             .observe(ObserveOptions {
                 accessibility: false,
                 screenshot: true,
-                max_screenshot_side: self.cfg().agent.max_screenshot_side,
+                max_screenshot_side: shot_side(&obs.screen, self.cfg().agent.max_screenshot_side),
                 ..ObserveOptions::default()
             })
             .await?;
@@ -650,7 +1137,7 @@ impl<'a> Run<'a> {
     /// Observe once the UI has reacted to the last actions and stopped moving,
     /// rather than after a fixed delay: quick apps cost little, slow ones get
     /// the time they need.
-    async fn observe_settled(&self, before: u64, after: After) -> Result<Observation> {
+    async fn observe_settled(&self, before: &Observation, after: After) -> Result<Observation> {
         let settle = Duration::from_millis(self.cfg().agent.settle_ms);
         // `quiet`: how long the screen must hold still. `patience`: how long to
         // wait for a first change. `cap`: for screens that never stop moving.
@@ -661,6 +1148,7 @@ impl<'a> Run<'a> {
             After::Input => (settle / 2, settle, settle * 3),
         };
         let start = Instant::now();
+        let before_fp = before.fingerprint();
         let mut seen: Option<(u64, Instant)> = None;
         loop {
             tokio::time::sleep(SETTLE_POLL.min(settle)).await;
@@ -673,15 +1161,41 @@ impl<'a> Run<'a> {
             seen = Some((fp, since));
             let still = since.elapsed() >= quiet;
             let waited = start.elapsed();
-            if (still && (fp != before || waited >= patience)) || waited >= cap {
+            // A click gives the button the keyboard at once; the sheet it opens
+            // comes later.
+            let effect = fp != before_fp
+                && !(matches!(after, After::Command) && obs.only_focus_moved(before));
+            if obs.page_is_late(before) && waited < PAGE_PATIENCE {
+                continue;
+            }
+            if (still && (effect || waited >= patience)) || waited >= cap {
                 return Ok(obs);
             }
         }
     }
 
+    /// Wait for the screen to change from `before` and settle, `ms` at most.
+    async fn wait_for_change(&mut self, before: &Observation, ms: u64) -> Result<()> {
+        let start = Instant::now();
+        let limit = Duration::from_millis(ms);
+        let quiet = self.cfg().agent.settle_ms.max(150);
+        let mut last = before.fingerprint();
+        let mut since: Option<Instant> = None;
+        while start.elapsed() < limit {
+            tokio::time::sleep(SETTLE_POLL).await;
+            let fp = self.observe().await?.fingerprint();
+            if fp != last {
+                last = fp;
+                since = Some(Instant::now());
+            } else if since.is_some_and(|t| t.elapsed() >= Duration::from_millis(quiet)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn can_see(&self) -> bool {
-        self.agent.planner.supports_vision()
-            && self.cfg().agent.screenshots != ScreenshotPolicy::Never
+        self.agent.can_see()
     }
 
     /// `puzzling`: the model does not know this place yet, asked to see it, or
@@ -703,30 +1217,62 @@ impl<'a> Run<'a> {
         let mut obs = self.observe().await?;
         let observe_ms = t.elapsed().as_millis() as u64;
 
+        // ── Reflex ───────────────────────────────────────────────────────────
+        // Open what is named before anyone has read the rest.
+        self.drain_commands().await?;
+        if self.leap.is_none() {
+            self.find_leap(&self.goal.clone(), !self.live || self.paused);
+        }
+        let opening = self.leap.as_ref().map(|l| l.name.clone());
+        let leapt = self.take_leap(&obs).await?;
+        if leapt == Some(true) && self.sentence_over().await? {
+            self.unseen_launch = Some(obs);
+            return Ok(String::new());
+        }
+        if leapt.is_some() {
+            obs = self.observe_settled(&obs, After::Launch).await?;
+        }
+
         if self.wants_screenshot(&obs, true) {
             self.add_screenshot(&mut obs).await?;
         }
-        let system = prompt::system_prompt(
-            &self.cfg().agent,
-            self.default_browser.as_deref(),
-            &self.preferences,
-        );
-        let mut tools = tool_specs();
-        tools.retain(|t| t.name != LOOK || self.can_see());
-        let max_tokens = self.cfg().planner.max_tokens;
+        let instructions = self
+            .agent
+            .instructions(self.default_browser.as_deref(), &self.preferences);
         let request = |messages: &[ChatMessage]| ModelRequest {
-            system: system.clone(),
             messages: elide_old_screens(messages),
-            tools: tools.clone(),
-            max_tokens,
-            temperature: None,
+            ..instructions.clone()
         };
         let mut messages = vec![self.user_turn(Vec::new(), &obs, None)];
+        if let (Some(_), Some(name)) = (leapt, &opening) {
+            messages[0].content.push(ContentPart::Text {
+                text: just_opened(name),
+            });
+        }
         // The next planner request, when already under way.
         let mut early: Option<EarlyStream> = None;
 
+        // ── "Encore" ─────────────────────────────────────────────────────────
+        // Once more what the last request did, a scroll or a key: no model
+        // can say it faster, and the fast judge alone cannot tell what "it" is.
+        if (!self.live || self.paused) && says_again(&self.goal) {
+            if let Some(again) = self.agent.last_repeatable() {
+                self.step += 1;
+                let t = Instant::now();
+                if let Ok(Exec::Executed) = self.perform(&again, &obs, Route::FastPath, None).await
+                {
+                    tracing::info!(ms = t.elapsed().as_millis() as u64, "done again");
+                    if self.sentence_over().await? {
+                        return Ok(String::new());
+                    }
+                }
+            }
+        }
+
         // ── Fast path ────────────────────────────────────────────────────────
-        if let Some(judge) = self.agent.judge.clone() {
+        if let Some(judge) = self.agent.judge.clone().filter(|_| leapt.is_none()) {
+            self.asked_at = Instant::now();
+            self.agent.just_asked();
             early = self.ask_early(|| request(&messages));
             self.emit(AgentEvent::Phase {
                 phase: Phase::Deciding,
@@ -744,6 +1290,11 @@ impl<'a> Run<'a> {
             )
             .await;
             let judge_ms = t.elapsed().as_millis() as u64;
+            let decision = match decision {
+                // The rest of the sentence makes it another request.
+                Ok(Ok(Some(d))) if !self.trust_confirmed(&d.action, &obs).await? => Ok(Ok(None)),
+                d => d,
+            };
             match decision {
                 Ok(Ok(Some(d))) => {
                     self.step += 1;
@@ -762,10 +1313,37 @@ impl<'a> Run<'a> {
                                 actions: 1,
                                 ..Default::default()
                             });
-                            return Ok(desc);
+                            tracing::debug!("fast path did: {desc}");
+                            let click = matches!(d.action, Action::Click { .. });
+                            if !click || asks_for_a_click(&self.goal) {
+                                // The screen shows it: nothing to read.
+                                if self.sentence_over().await? {
+                                    return Ok(String::new());
+                                }
+                            } else {
+                                // "Add the burger": the click may only have opened it.
+                                let now = self.observe_settled(&obs, After::Input).await?;
+                                self.history.push(desc.clone());
+                                let check = fastpath::goal_reached(
+                                    judge.as_ref(),
+                                    &self.goal,
+                                    &self.history,
+                                    &now,
+                                );
+                                let limit = Duration::from_millis(fast.timeout_ms);
+                                let done = tokio::time::timeout(limit, check).await;
+                                if matches!(done, Ok(Ok(p)) if p >= fast.completion_threshold)
+                                    && self.sentence_over().await?
+                                {
+                                    return Ok(String::new());
+                                }
+                            }
+                            tracing::debug!("not finished by that click: on to the planner");
+                            String::new()
                         }
                         // Anything else: let the planner handle it, knowing what happened.
                         Ok(Exec::Declined) => "declined by the user".to_string(),
+                        Ok(Exec::Unconfirmed) => "not confirmed by the user".to_string(),
                         Ok(Exec::Blocked(r)) => format!("blocked by safety policy: {r}"),
                         Err(Error::Cancelled) => return Err(Error::Cancelled),
                         Err(e) => {
@@ -776,16 +1354,22 @@ impl<'a> Run<'a> {
                             format!("failed: {e}")
                         }
                     };
-                    self.history.push(format!("({problem}) {desc}"));
+                    let note = if problem.is_empty() {
+                        format!(
+                            "Just done for this request: {desc}. Do not do it again. If this \
+                             finished the request, call `done`; if not, go on from here."
+                        )
+                    } else {
+                        self.history.push(format!("({problem}) {desc}"));
+                        format!("Already tried, {problem}: {desc}")
+                    };
                     early = None;
                     obs = self.observe().await?;
                     if self.wants_screenshot(&obs, true) {
                         self.add_screenshot(&mut obs).await?;
                     }
                     let mut turn = self.user_turn(Vec::new(), &obs, None);
-                    turn.content.push(ContentPart::Text {
-                        text: format!("Already tried, {problem}: {desc}"),
-                    });
+                    turn.content.push(ContentPart::Text { text: note });
                     messages = vec![turn];
                 }
                 Ok(Ok(None)) => tracing::debug!(judge_ms, "fast path deferred to planner"),
@@ -799,7 +1383,7 @@ impl<'a> Run<'a> {
         let mut lost = 0usize;
 
         loop {
-            if self.step >= self.cfg().agent.max_steps {
+            if self.step >= self.limit {
                 return Err(Error::Other(anyhow::anyhow!(
                     "stopped after {} steps without finishing",
                     self.step
@@ -818,13 +1402,32 @@ impl<'a> Run<'a> {
                 tracing::debug!(step = self.step, "to the model:\n{}", turn_text(turn));
             }
             let t_model = Instant::now();
-            let started = match early.take() {
-                Some(e) => e.stream().await,
-                None => self.agent.planner.stream(request(&messages)).await,
+            self.drain_commands().await?;
+            if self.has_news() {
+                // Said while the screen was read or the fast model decided.
+                early = None;
+                self.leap_and_look(&mut obs, &mut messages).await?;
+                self.tell(&mut messages);
+            }
+            self.agent.just_asked();
+            if early.is_none() {
+                self.asked_at = Instant::now();
+            }
+            let asked = match early.take() {
+                Some(e) => e,
+                None => {
+                    let (planner, request) = (self.agent.planner.clone(), request(&messages));
+                    EarlyStream(tokio::spawn(async move { planner.stream(request).await }))
+                }
             };
-            let mut stream = match started {
-                Ok(s) => s,
-                Err(e) => {
+            let mut stream = match self.unless_news(asked.stream()).await? {
+                None => {
+                    self.leap_and_look(&mut obs, &mut messages).await?;
+                    self.ask_anew(&mut messages, t_model);
+                    continue;
+                }
+                Some(Ok(s)) => s,
+                Some(Err(e)) => {
                     self.reconnect(&mut lost, e).await?;
                     self.step -= 1;
                     continue;
@@ -839,6 +1442,8 @@ impl<'a> Run<'a> {
             let mut skip_rest: Option<&'static str> = None;
             let mut ui_actions = 0u32;
             // An app or URL was opened and may not be in front yet…
+            // A click opened a list of choices, not on the screen the model saw.
+            let mut list_open = false;
             let mut launched = false;
             // An app or URL was opened at some point of this turn.
             let mut opened_now = false;
@@ -854,8 +1459,23 @@ impl<'a> Run<'a> {
             let mut act_ms = 0u64;
 
             let mut dropped = None;
+            let mut first_token_ms: Option<u64> = None;
+            let mut overtaken = false;
 
-            while let Some(ev) = stream.next().await {
+            loop {
+                // Until it has called a tool, an answer can still be dropped
+                // for a better one.
+                let ev = match calls.is_empty() {
+                    false => stream.next().await,
+                    true => match self.unless_news(stream.next()).await? {
+                        Some(ev) => ev,
+                        None => {
+                            overtaken = true;
+                            break;
+                        }
+                    },
+                };
+                let Some(ev) = ev else { break };
                 let ev = match ev {
                     Ok(ev) => ev,
                     Err(e) => {
@@ -863,6 +1483,7 @@ impl<'a> Run<'a> {
                         break;
                     }
                 };
+                first_token_ms.get_or_insert_with(|| t_model.elapsed().as_millis() as u64);
                 match ev {
                     ModelEvent::TextDelta(d) => {
                         self.emit(AgentEvent::Thinking { delta: d.clone() });
@@ -900,15 +1521,45 @@ impl<'a> Run<'a> {
                             results.push(if gone {
                                 result("not shown: look at the new screen first".into(), true)
                             } else {
-                                match mark_from(&input, &obs) {
+                                let target: Vec<_> = target_from(&input, "").into_iter().collect();
+                                let mark = match self.in_place(&target, &obs).await {
+                                    Ok(now) => mark_from(&input, now.as_ref().unwrap_or(&obs)),
+                                    Err(e) => Err(e),
+                                };
+                                match mark {
                                     Ok(mark) => {
                                         let what = format!("{:?}", mark.shape).to_lowercase();
+                                        if mark.seconds == 0.0 {
+                                            self.agent
+                                                .marks
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(match &mark.label {
+                                                    Some(l) => format!("{what} \"{l}\""),
+                                                    None => what.clone(),
+                                                });
+                                        }
                                         self.emit(AgentEvent::PointOut { mark });
                                         result(format!("shown to the user ({what})"), false)
                                     }
                                     Err(e) => result(format!("not shown: {e}"), true),
                                 }
                             });
+                            continue;
+                        }
+                        if name == CLEAR_MARKS {
+                            self.agent.marks_cleared();
+                            self.emit(AgentEvent::ClearMarks);
+                            results.push(result("the marks are gone".into(), false));
+                            continue;
+                        }
+                        if name == REMEMBER {
+                            let note = input.get("text").and_then(|t| t.as_str());
+                            if let Some(note) = note.map(str::trim).filter(|n| !n.is_empty()) {
+                                self.last_note =
+                                    crate::observation::truncate(note, 300).into_owned();
+                            }
+                            results.push(result("ok".into(), false));
                             continue;
                         }
                         if name == LOOK {
@@ -930,6 +1581,21 @@ impl<'a> Run<'a> {
                                 continue;
                             }
                         };
+                        if let (Action::Click { .. }, false, false) = (&action, launched, moved) {
+                            if let Some(why) = wrong_id(&input, &obs) {
+                                tracing::info!("{why}");
+                                results.push(result(why, true));
+                                skip_rest = Some("the previous click had the wrong id");
+                                continue;
+                            }
+                        }
+                        // Open, a list takes the next click only to close.
+                        if list_open && !action.targets().is_empty() {
+                            let why = "a list may have opened; choose in it first";
+                            results.push(result(format!("not executed: {why}"), true));
+                            skip_rest = Some(why);
+                            continue;
+                        }
                         match action {
                             Action::Done { summary, hang_up } => {
                                 finished = Some(summary);
@@ -941,6 +1607,12 @@ impl<'a> Run<'a> {
                                 results.push(result("asked".into(), false));
                             }
                             action => {
+                                if !self.trust_confirmed(&action, &obs).await? {
+                                    let why = "the user said more, or something else";
+                                    results.push(result(format!("not executed: {why}"), true));
+                                    skip_rest = Some(why);
+                                    continue;
+                                }
                                 let interrupted = match self.check_interrupts().await? {
                                     Interrupt::None => None,
                                     Interrupt::Redirect => Some("the user gave new instructions"),
@@ -957,6 +1629,27 @@ impl<'a> Run<'a> {
                                     phase: Phase::Acting,
                                 });
                                 let t_act = Instant::now();
+                                // A pause for the last action to take effect: the
+                                // screen tells when it has, often much sooner.
+                                if matches!(action, Action::Wait { ms } if ms <= SHORT_WAIT_MS)
+                                    && (launched || ui_actions > 0)
+                                {
+                                    if !launched {
+                                        self.observe_settled(&obs, After::Command).await?;
+                                    }
+                                    act_ms += t_act.elapsed().as_millis() as u64;
+                                    // Left out of the conversation: seeing them
+                                    // there, the model adds one to each turn.
+                                    calls.pop();
+                                    continue;
+                                }
+                                if let (Action::Wait { ms }, false) = (&action, launched) {
+                                    // Until something happens, `ms` at most.
+                                    self.wait_for_change(&obs, *ms).await?;
+                                    act_ms += t_act.elapsed().as_millis() as u64;
+                                    results.push(result("ok".into(), false));
+                                    continue;
+                                }
                                 if (launched || moved) && !action.targets().is_empty() {
                                     // What the model pointed at is on the old screen.
                                     let why = "another app was opened; look at its screen first";
@@ -967,8 +1660,7 @@ impl<'a> Run<'a> {
                                 if launched {
                                     // Until the app just opened is in front, keys would
                                     // go to the previous one.
-                                    let before = obs.fingerprint();
-                                    let new = self.observe_settled(before, After::Launch).await?;
+                                    let new = self.observe_settled(&obs, After::Launch).await?;
                                     answered.get_or_insert(std::mem::replace(&mut obs, new));
                                     launched = false;
                                     moved = true;
@@ -977,8 +1669,7 @@ impl<'a> Run<'a> {
                                     && matches!(action, Action::TypeText { target: None, .. })
                                 {
                                     // Let the new window, tab or field take the focus.
-                                    self.observe_settled(obs.fingerprint(), After::Input)
-                                        .await?;
+                                    self.observe_settled(&obs, After::Input).await?;
                                 }
                                 opens = match &action {
                                     Action::PressKeys { keys } => {
@@ -996,6 +1687,15 @@ impl<'a> Run<'a> {
                                     Action::SelectMenu { .. } | Action::FocusWindow { .. } => true,
                                     _ => false,
                                 };
+                                if ui_actions > 0 && self.may_buy(&action, &obs) {
+                                    // The total may have just changed, or the
+                                    // keyboard moved to the button.
+                                    let why = "this may place an order: look at the screen \
+                                               first, then do it alone";
+                                    results.push(result(format!("not executed: {why}"), true));
+                                    skip_rest = Some("an order needs a look at the screen first");
+                                    continue;
+                                }
                                 let outcome =
                                     self.perform(&action, &obs, Route::Planner, None).await;
                                 act_ms += t_act.elapsed().as_millis() as u64;
@@ -1021,7 +1721,23 @@ impl<'a> Run<'a> {
                                             .targets()
                                             .iter()
                                             .any(|t| matches!(t, Target::Element { .. }));
+                                        if let Action::Click {
+                                            target: Target::Element { element },
+                                            ..
+                                        } = &action
+                                        {
+                                            if self.instead.is_none() {
+                                                self.clicked.push(*element);
+                                            }
+                                            list_open = obs
+                                                .element(*element)
+                                                .is_some_and(|e| e.role == "popupbutton");
+                                        }
                                         let done = match on_element {
+                                            _ if self.instead.is_some() => format!(
+                                                "ok: {}",
+                                                self.instead.take().unwrap_or_default()
+                                            ),
                                             true => format!("ok: {}", action.describe(Some(&obs))),
                                             false => "ok".into(),
                                         };
@@ -1034,6 +1750,17 @@ impl<'a> Run<'a> {
                                         ));
                                         skip_rest =
                                             Some("a previous action was declined by the user");
+                                    }
+                                    Ok(Exec::Unconfirmed) => {
+                                        results.push(result(
+                                            "not done: asked to confirm it, the user said \
+                                             something else. If that refuses or changes the \
+                                             request, follow it. If it has nothing to do with \
+                                             it, do this again: they will be asked again"
+                                                .into(),
+                                            true,
+                                        ));
+                                        skip_rest = Some("the previous action was not confirmed");
                                     }
                                     Ok(Exec::Blocked(r)) => {
                                         results.push(result(
@@ -1061,6 +1788,7 @@ impl<'a> Run<'a> {
                     ModelEvent::Done { usage, stop_reason } => {
                         tracing::debug!(
                             step = self.step,
+                            first_token_ms,
                             input = usage.input_tokens,
                             cached = usage.cache_read_tokens,
                             output = usage.output_tokens,
@@ -1071,6 +1799,11 @@ impl<'a> Run<'a> {
                 }
             }
             drop(stream);
+            if overtaken {
+                self.leap_and_look(&mut obs, &mut messages).await?;
+                self.ask_anew(&mut messages, t_model);
+                continue;
+            }
             if let Some(e) = dropped {
                 self.reconnect(&mut lost, e).await?;
                 if calls.is_empty() {
@@ -1085,12 +1818,21 @@ impl<'a> Run<'a> {
             metrics.model_ms = t_model.elapsed().as_millis() as u64;
             metrics.act_ms = act_ms;
             metrics.actions = ui_actions;
+            if ui_actions > 0 {
+                // It acts on the answer.
+                self.unanswered = None;
+                self.asked_again = 0;
+                self.resumed = false;
+            }
 
             let mut assistant = Vec::new();
             if !text.trim().is_empty() {
                 assistant.push(ContentPart::Text { text: text.clone() });
             }
             log_answer(self.step, metrics.model_ms, &text, &calls, &results);
+            if !text.trim().is_empty() {
+                self.last_note = crate::observation::truncate(text.trim(), 300).into_owned();
+            }
             let had_calls = !calls.is_empty();
             assistant.extend(calls);
             if !assistant.is_empty() {
@@ -1107,10 +1849,53 @@ impl<'a> Run<'a> {
                 if awaiting {
                     tracing::info!("the model is done for now, the user is still talking: waiting");
                 }
+                if awaiting && ui_actions == 0 {
+                    // Nothing in it for the task so far (talk to someone
+                    // else, a hesitation): no need to ask again at each word.
+                    self.hold_partials = true;
+                }
                 let more = awaiting && self.wait_for_more().await?;
                 if awaiting {
                     tracing::info!(more, "stopped waiting for the user");
                 }
+                // What they said did not answer the question: it still stands.
+                let quiet =
+                    ui_actions == 0 && finished.as_deref().is_some_and(|f| f.trim().is_empty());
+                let more = more || (quiet && self.ask_again().await?);
+                // It stopped for a noise it took for the user: their request
+                // may be half done.
+                // Told at a pause what was all of the sentence, it knew enough.
+                let knew = self.on_trust;
+                let noise = awaiting && !more && quiet && !knew && !self.live && !self.resumed;
+                if noise {
+                    self.resumed = true;
+                    self.pending_user_text.push(
+                        match self.nothing_more {
+                            true => {
+                                "The user has finished talking: that was all of it. If it asks \
+                                 for something not done yet, do it now; if not, call `done` again."
+                            }
+                            false => {
+                                "It was only a noise, the user said nothing more. If their \
+                                 request is not finished, go on with it now; if it is, call \
+                                 `done` again."
+                            }
+                        }
+                        .into(),
+                    );
+                }
+                // Told that the user was still talking, it only said that it
+                // waits, and meanwhile their sentence ended.
+                let waited = quiet && self.told_talking && !awaiting && !self.resumed;
+                if waited {
+                    self.resumed = true;
+                    self.pending_user_text.push(
+                        "The user has finished talking: that was all of it. If it asks for \
+                         something not done yet, do it now; if not, call `done` again."
+                            .into(),
+                    );
+                }
+                let more = more || noise || waited;
                 if !more {
                     if opened_now {
                         // Ends without looking again: see afterwards what it started.
@@ -1137,6 +1922,7 @@ impl<'a> Run<'a> {
                     self.wait_for_more().await?
                 };
                 if !held {
+                    self.unanswered = Some(q.clone());
                     self.emit(AgentEvent::Question { question: q });
                     let answer = self.wait_for_answer().await?;
                     self.hear(answer);
@@ -1152,7 +1938,7 @@ impl<'a> Run<'a> {
                     _ if opens => After::Command,
                     _ => After::Input,
                 };
-                self.observe_settled(prev_fp, after).await?
+                self.observe_settled(&obs, after).await?
             } else {
                 self.observe().await?
             };
@@ -1174,11 +1960,13 @@ impl<'a> Run<'a> {
             self.drain_commands().await?;
             let check_completion = ui_actions > 0 && !self.awaiting_user();
             self.focus = None;
+            self.check_in_if_due();
             messages.push(self.user_turn(results, &new_obs, Some((before, unchanged))));
 
             // Early stop: let Jev check completion instead of waiting for a planner turn.
             if check_completion {
                 if let Some(judge) = self.agent.judge.clone() {
+                    self.asked_at = Instant::now();
                     early = self.ask_early(|| request(&messages));
                     let t_j = Instant::now();
                     let fast = &self.cfg().fast;
@@ -1191,9 +1979,9 @@ impl<'a> Run<'a> {
                     if let Ok(Ok(p)) = check {
                         if p >= fast.completion_threshold {
                             self.emit_metrics(metrics);
-                            // Not `text`: next to actions, it is the model's own note.
-                            let last = self.history.last().cloned();
-                            return Ok(last.unwrap_or_else(|| "Done.".into()));
+                            // The screen shows it. Not `text`: next to
+                            // actions, it is the model's own note.
+                            return Ok(String::new());
                         }
                     }
                 }
@@ -1202,6 +1990,25 @@ impl<'a> Run<'a> {
 
             obs = new_obs;
         }
+    }
+
+    /// Add what the user said since to the turn the planner is about to read.
+    fn tell(&mut self, messages: &mut [ChatMessage]) {
+        let text = self.news(true);
+        if let (Some(turn), false) = (messages.last_mut(), text.is_empty()) {
+            turn.content.push(ContentPart::Text {
+                text: text.trim_end().into(),
+            });
+        }
+    }
+
+    /// The user said more before the planner did anything: ask again at once
+    /// with their words, rather than let it finish on the old ones.
+    fn ask_anew(&mut self, messages: &mut [ChatMessage], since: Instant) {
+        let lost_ms = since.elapsed().as_millis() as u64;
+        tracing::debug!(lost_ms, "the user said more: asking the model anew");
+        self.tell(messages);
+        self.step -= 1;
     }
 
     /// Send the next planner request while the fast model is deciding.
@@ -1256,6 +2063,11 @@ impl<'a> Run<'a> {
         obs: &Observation,
         since: Option<(&Observation, bool)>,
     ) -> ChatMessage {
+        *self
+            .agent
+            .on_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = obs.words();
         let mut content = results;
         let mut text = String::new();
         if since.is_none() {
@@ -1292,20 +2104,29 @@ impl<'a> Run<'a> {
                 }
                 for p in older {
                     text.push_str(&format!("- {} → {}\n", p.goal, p.outcome));
+                    if let Some(said) = also_said(&p.said) {
+                        text.push_str(&format!("  (the user also said: {said})\n"));
+                    }
                     if !p.opened.is_empty() {
                         text.push_str(&format!("  (it opened {})\n", p.opened.join("; ")));
                     }
                 }
-                text.push_str(&format!(
-                    "Just before, the user asked: {}\nOutcome: {}\n",
-                    last.goal, last.outcome
-                ));
+                text.push_str(&format!("Just before, the user asked: {}\n", last.goal));
+                if let Some(said) = also_said(&last.said) {
+                    text.push_str(&format!("During it they also said: {said}\n"));
+                }
+                text.push_str(&format!("Outcome: {}\n", last.outcome));
                 if !last.opened.is_empty() {
                     text.push_str(&format!("It opened: {}\n", last.opened.join("; ")));
                 }
                 text.push('\n');
             }
-            if self.live {
+            if self.live && self.paused {
+                text.push_str(&format!(
+                    "Request (they have just stopped talking, it is most likely complete): {}\n\n",
+                    self.goal
+                ));
+            } else if self.live {
                 text.push_str(&format!(
                     "Request, still being said (their first words): {}\n\n",
                     self.goal
@@ -1314,28 +2135,7 @@ impl<'a> Run<'a> {
                 text.push_str(&format!("Request: {}\n\n", self.goal));
             }
         }
-        let heard_from_user = !self.pending_user_text.is_empty();
-        for u in self.pending_user_text.drain(..) {
-            text.push_str(&format!("{u}\n\n"));
-        }
-        // What to close if the user has just changed their mind.
-        if heard_from_user && !self.opened.is_empty() {
-            text.push_str(&format!(
-                "Opened by you during this task: {}\n\n",
-                self.opened.join("; ")
-            ));
-        }
-        if self.listening {
-            if self.heard != self.shown && !self.heard.is_empty() {
-                text.push_str(&format!(
-                    "The user is still talking. What they said so far: {}\n\n",
-                    self.heard
-                ));
-                self.shown = self.heard.clone();
-            } else if since.is_some() {
-                text.push_str("The user is still talking.\n\n");
-            }
-        }
+        text.push_str(&self.news(since.is_some()));
         match since {
             Some((_, true)) => {
                 text.push_str("Note: the screen did not change after your last actions.\n\n")
@@ -1346,6 +2146,27 @@ impl<'a> Run<'a> {
                 }
             }
             None => {}
+        }
+        let clicked = std::mem::take(&mut self.clicked);
+        if let Some((before, _)) = since {
+            if obs.page_is_late(before) {
+                text.push_str(
+                    "Note: the page is still loading what you clicked, its address has changed \
+                     already. Wait for it: a second click could close it.\n\n",
+                );
+            }
+            for note in obs.without_effect(&clicked, before) {
+                text.push_str(&format!("Note: {note}.\n\n"));
+            }
+        }
+        {
+            let marks = self.agent.marks.lock().unwrap_or_else(|e| e.into_inner());
+            if !marks.is_empty() {
+                text.push_str(&format!(
+                    "Your marks still on the user's screen: {}.\n\n",
+                    marks.join(", ")
+                ));
+            }
         }
         let hide = |t: &str| {
             self.agent
@@ -1362,13 +2183,27 @@ impl<'a> Run<'a> {
         content.push(ContentPart::Text {
             text: format!(
                 "{SCREEN_MARKER}\n{}",
-                hide(&obs.to_compact_text(self.cfg().agent.max_observation_lines))
+                hide(&format!(
+                    "{}{}",
+                    obs.to_compact_text(self.cfg().agent.max_observation_lines),
+                    obs.beyond_text(MAX_BEYOND_LINES)
+                ))
             ),
         });
         if std::mem::take(&mut self.shot_withheld) {
             content.push(ContentPart::Text {
                 text: "(No screenshot: card details are filled in on this screen.)".into(),
             });
+        }
+        // Far behind by now, and the details of an order are easily lost.
+        if since.is_some() && !(self.live && self.heard != self.shown) {
+            const LAST: usize = 5;
+            let from = self.said.len().saturating_sub(LAST);
+            if let Some(said) = also_said(&self.said[from..]) {
+                content.push(ContentPart::Text {
+                    text: format!("{REMINDER} {said})"),
+                });
+            }
         }
         if let Some(shot) = &obs.screenshot {
             content.push(ContentPart::Image {
@@ -1391,6 +2226,16 @@ impl<'a> Run<'a> {
     fn emit_metrics(&self, metrics: StepMetrics) {
         tracing::debug!(?metrics, "step");
         self.emit(AgentEvent::Metrics { metrics });
+    }
+
+    /// Whether this places an order, or might if the keyboard has moved to
+    /// the button since `obs`.
+    fn may_buy(&self, action: &Action, obs: &Observation) -> bool {
+        let focus = self.focus.and_then(|id| obs.element(id));
+        purchase::of(action, obs, focus).is_some()
+            || (matches!(action, Action::PressKeys { .. })
+                && purchase::validates(action)
+                && purchase::has_order_button(obs))
     }
 
     /// Safety gate + actuation for one action.
@@ -1462,6 +2307,33 @@ impl<'a> Run<'a> {
                 v => v,
             }
         };
+        // Whatever the settings and the judge say.
+        let buys = purchase::of(action, obs, focus);
+        let verdict = match (&buys, verdict) {
+            (_, Verdict::Block(r)) => return Ok(Exec::Blocked(r)),
+            (Some(_), _) if !secrets.is_empty() => {
+                return Ok(Exec::Blocked(
+                    "type the secret without submit; the order is a step of its own".into(),
+                ))
+            }
+            (Some(p), _) => {
+                let tried = (site.clone(), p.label.clone());
+                if self.bought.contains(&tried) {
+                    return Ok(Exec::Blocked(format!(
+                        "\"{}\" was already pressed on {site} and may have gone through: never \
+                         press it twice. Tell the user what the page says now, and let them decide",
+                        p.label
+                    )));
+                }
+                Verdict::Confirm(match &p.total {
+                    Some(sum) => format!("real order or payment on {site}, total {sum}"),
+                    None => format!(
+                        "real order or payment on {site}; no total found, check it on the screen"
+                    ),
+                })
+            }
+            (None, v) => v,
+        };
         match verdict {
             Verdict::Block(r) => return Ok(Exec::Blocked(r)),
             Verdict::Confirm(reason) => {
@@ -1481,14 +2353,30 @@ impl<'a> Run<'a> {
                     request_id,
                     description: desc.clone(),
                     reason,
+                    purchase: buys.is_some(),
                 });
                 let heard = self.said.len();
                 if !self.wait_for_confirmation(request_id).await? {
-                    // Refused outright, rather than answered with an instruction.
-                    if self.said.len() == heard {
-                        self.declined.push((desc, 0));
+                    if self.said.len() != heard {
+                        return Ok(Exec::Unconfirmed);
                     }
+                    self.declined.push((desc, 0));
                     return Ok(Exec::Declined);
+                }
+                if let Some(p) = &buys {
+                    // They agreed to that sum on that site, nothing else.
+                    let options = ObserveOptions::default();
+                    let now = self.agent.perception.observe(options).await?;
+                    let same_sum =
+                        p.total.is_none() || purchase::total_due(&now) == purchase::total_due(obs);
+                    if site_of(&now) != site || !same_sum {
+                        return Ok(Exec::Blocked(
+                            "the page or its total changed since the user agreed: look again, \
+                             then ask again by doing it"
+                                .into(),
+                        ));
+                    }
+                    self.bought.push((site.clone(), p.label.clone()));
                 }
                 let mut vault = self.agent.vault.lock().unwrap_or_else(|e| e.into_inner());
                 for l in &secrets {
@@ -1497,6 +2385,24 @@ impl<'a> Run<'a> {
             }
             Verdict::Allow => {}
         }
+        let moved = self.in_place(&action.targets(), obs).await?;
+        let obs = moved.as_ref().unwrap_or(obs);
+        // The name of an option stands for its "+", which the listing cannot
+        // tell apart from the others while it is out of sight.
+        let instead = match action {
+            Action::Click {
+                target: Target::Element { element },
+                button: MouseButton::Left,
+                count: 1,
+                with,
+            } if with.is_empty() => self.adds_instead(*element, obs).await?,
+            _ => None,
+        };
+        let (action, obs, desc) = match &instead {
+            Some((a, o)) => (a, o, a.describe(Some(o))),
+            None => (action, obs, desc),
+        };
+        self.instead = instead.is_some().then(|| desc.clone());
         self.emit(AgentEvent::Action {
             step: self.step,
             description: desc.clone(),
@@ -1531,13 +2437,75 @@ impl<'a> Run<'a> {
             .actuator
             .perform(sent, obs, self.cfg().agent.action_speed)
             .await?;
-        if let Action::Click { .. } | Action::TypeText { .. } = action {
+        if instead.is_some() {
+            // Its id is of another capture.
+            self.focus = None;
+        } else if let Action::Click { .. } | Action::TypeText { .. } = action {
             if let Some(Target::Element { element }) = action.targets().first() {
                 self.focus = Some(*element);
             }
         }
         self.history.push(desc);
+        self.performed.push(action.clone());
         Ok(Exec::Executed)
+    }
+
+    /// The click on the "+" of the option that the text `element` names, if it
+    /// has one, and the screen to do it on.
+    async fn adds_instead(
+        &self,
+        element: ElementId,
+        obs: &Observation,
+    ) -> Result<Option<(Action, Observation)>> {
+        let Some(text) = obs.element(element).filter(|e| e.role == "text") else {
+            return Ok(None);
+        };
+        let found = if obs.is_beyond(element) {
+            // Just scrolled to: its row can only be read now.
+            let now = self.observe().await?;
+            let y = text.frame.center().y;
+            let same = |e: &&UiElement| e.role == "text" && e.name == text.name;
+            let away = |e: &&UiElement| (e.frame.center().y - y).abs() as i64;
+            let there = now.elements.iter().filter(same).min_by_key(away);
+            let near = there.filter(|e| away(e) < 40).map(|e| e.id);
+            near.and_then(|id| now.adds(id)).map(|id| (id, now))
+        } else {
+            obs.adds(element).map(|id| (id, obs.clone()))
+        };
+        Ok(found.and_then(|(id, on)| {
+            let click = Action::Click {
+                target: Target::Element { element: id },
+                button: MouseButton::Left,
+                count: 1,
+                with: Vec::new(),
+            };
+            let safe = crate::safety::is_light_click(&click, &on);
+            safe.then_some((click, on))
+        }))
+    }
+
+    /// The screen with these targets where they are now, scrolled to if they
+    /// were out of sight. `None` if they have not moved.
+    async fn in_place(&self, targets: &[Target], obs: &Observation) -> Result<Option<Observation>> {
+        let mut moved = Vec::new();
+        for t in targets {
+            let Target::Element { element } = t else {
+                continue;
+            };
+            let Some(e) = obs.element(*element) else {
+                continue;
+            };
+            match self.agent.actuator.locate(*element, obs).await? {
+                Some(now) if now != e.frame => moved.push((*element, now)),
+                None if obs.is_beyond(*element) => {
+                    return Err(Error::Platform(
+                        "could not scroll to it: scroll there first".into(),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        Ok((!moved.is_empty()).then(|| obs.with_moved(&moved)))
     }
 
     /// Between actions: apply queued commands and yield to the user if they grabbed the mouse.
@@ -1593,8 +2561,8 @@ impl<'a> Run<'a> {
                     self.emit(AgentEvent::Resumed);
                     return Ok(Interrupt::Redirect);
                 }
-                Some(UserCommand::Speech { text, done }) => {
-                    if self.speech(text, done) || (done && self.awaiting_user()) {
+                Some(UserCommand::Speech { text, done, pause }) => {
+                    if self.speech(text, done, pause) || (done && self.awaiting_user()) {
                         self.emit(AgentEvent::Resumed);
                         return Ok(Interrupt::Redirect);
                     }
@@ -1617,9 +2585,9 @@ impl<'a> Run<'a> {
                     self.hear(text);
                     return Ok(false);
                 }
-                Some(UserCommand::Speech { text, done }) => {
+                Some(UserCommand::Speech { text, done, pause }) => {
                     let empty = text.trim().is_empty();
-                    self.speech(text, done);
+                    self.speech(text, done, pause);
                     if done && !empty {
                         return Ok(false);
                     }
@@ -1628,6 +2596,24 @@ impl<'a> Run<'a> {
                 Some(_) => {}
             }
         }
+    }
+
+    /// The model let pass what the user said while its question waits for an
+    /// answer: ask it again rather than end the task and lose its place.
+    /// `Ok(true)`: an answer came, there is more to do.
+    async fn ask_again(&mut self) -> Result<bool> {
+        let Some(q) = self.unanswered.clone() else {
+            return Ok(false);
+        };
+        if self.asked_again >= ASK_AGAIN_MAX {
+            return Ok(false);
+        }
+        self.asked_again += 1;
+        tracing::info!("not an answer: the question still stands: {q:?}");
+        self.emit(AgentEvent::Question { question: q });
+        let answer = self.wait_for_answer().await?;
+        self.hear(answer);
+        Ok(true)
     }
 
     async fn wait_for_answer(&mut self) -> Result<String> {
@@ -1641,11 +2627,21 @@ impl<'a> Run<'a> {
                 Some(UserCommand::Answer { text }) | Some(UserCommand::Redirect { text }) => {
                     return Ok(text)
                 }
-                Some(UserCommand::Speech { text, done }) => {
+                Some(UserCommand::Speech { text, done, pause }) => {
                     if !done {
                         self.listening = true;
+                        if pause && !text.trim().is_empty() {
+                            // Most likely all of the answer: go on with it,
+                            // the end of the sentence will confirm it.
+                            let text = text.trim().to_string();
+                            self.paused = true;
+                            self.heard = text.clone();
+                            self.shown = text.clone();
+                            return Ok(text);
+                        }
                     } else {
                         self.listening = false;
+                        self.paused = false;
                         self.heard.clear();
                         self.shown.clear();
                         if !text.trim().is_empty() {
@@ -1658,6 +2654,151 @@ impl<'a> Run<'a> {
             }
         }
     }
+}
+
+/// How long to wait for a page whose address has changed already.
+const PAGE_PATIENCE: Duration = Duration::from_secs(4);
+
+/// Longest pause after an action that is cut short once the screen is still.
+const SHORT_WAIT_MS: u64 = 3000;
+
+/// Most lines given to what the page holds out of sight.
+const MAX_BEYOND_LINES: usize = 120;
+
+/// The longest side to capture: the screen's own size in points when the
+/// model can take it whole, so that a pixel of the screenshot is a point to
+/// click and no coordinate needs converting.
+fn shot_side(screen: &crate::observation::ScreenInfo, configured: u32) -> u32 {
+    const MODEL_MAX: u32 = 1568;
+    let points = screen.width.max(screen.height).round() as u32;
+    match points {
+        p if p > configured && p <= MODEL_MAX => p,
+        _ => configured,
+    }
+}
+
+/// How many times a question is asked again after talk that did not answer it.
+const ASK_AGAIN_MAX: u32 = 3;
+
+/// How long after a request "encore" still means it.
+const AGAIN_WITHIN: Duration = Duration::from_secs(90);
+
+/// Actions that "encore" may repeat: they move around, change nothing.
+fn repeatable(a: &Action) -> bool {
+    const MOVES: &[&str] = &[
+        "up",
+        "down",
+        "left",
+        "right",
+        "pageup",
+        "page_up",
+        "pagedown",
+        "page_down",
+        "space",
+        "home",
+        "end",
+        "tab",
+    ];
+    match a {
+        Action::Scroll { .. } => true,
+        Action::PressKeys { keys } => keys.iter().all(|k| {
+            let k = k.to_lowercase();
+            MOVES.contains(&k.as_str()) || k == "shift" || k == "ctrl" || k == "control"
+        }),
+        _ => false,
+    }
+}
+
+/// Whether a click is all they ask for ("clique sur Partager", "ouvre le
+/// premier"), not what it should lead to ("ajoute le burger").
+fn asks_for_a_click(goal: &str) -> bool {
+    const CLICKS: &[&str] = &[
+        "clic",
+        "cliqu",
+        "click",
+        "ouvre",
+        "ouvrir",
+        "open",
+        "appui",
+        "press",
+        "tap",
+        "coche",
+        "décoche",
+        "check",
+        "uncheck",
+        "tick",
+        "sélectionne",
+        "select",
+        "va",
+        "go",
+        "affiche",
+        "montre",
+        "show",
+        "ferme",
+        "close",
+    ];
+    let whole = |w: &str| w.chars().count() <= 3;
+    goal.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(6)
+        .map(str::to_lowercase)
+        .any(|w| {
+            let mut all = CLICKS.iter();
+            all.any(|c| w == *c || (!whole(c) && w.starts_with(c)))
+        })
+        // "Ouvre le burger et ajoute-le".
+        && !goal
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w.to_lowercase().as_str(), "et" | "puis" | "and" | "then"))
+}
+
+/// "Encore", "encore un peu", "continue", "plus", "again", "a bit more".
+fn says_again(goal: &str) -> bool {
+    const AGAIN: &[&str] = &[
+        "encore",
+        "continue",
+        "continues",
+        "refais",
+        "redescends",
+        "remonte",
+        "again",
+        "more",
+        "plus",
+    ];
+    const ALSO: &[&str] = &[
+        "un", "une", "peu", "petit", "fois", "la", "même", "chose", "pareil", "comme", "ça", "ca",
+        "stp", "plait", "plaît", "s", "il", "te", "vous", "oui", "ouais", "vas", "y", "va", "a",
+        "bit", "little", "once", "please", "and", "et", "de", "the", "same",
+    ];
+    let words: Vec<String> = goal
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    !words.is_empty()
+        && words.len() <= 8
+        && words.iter().any(|w| AGAIN.contains(&w.as_str()))
+        && words
+            .iter()
+            .all(|w| AGAIN.contains(&w.as_str()) || ALSO.contains(&w.as_str()))
+}
+
+/// What the user said during an earlier task, the latest last, in one line:
+/// what they asked for and answered must not be asked again.
+fn also_said(said: &[String]) -> Option<String> {
+    const KEEP: usize = 8;
+    let said: Vec<String> = said
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .skip(said.len().saturating_sub(KEEP))
+        .map(|s| {
+            format!(
+                "\"{}\"",
+                crate::observation::truncate(s.trim(), 200).into_owned()
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join(" | "))
 }
 
 /// Where a secret would be typed: the page's host, else the app.
@@ -1772,6 +2913,75 @@ fn extends(old: &str, new: &str) -> bool {
     new.starts_with(&old)
 }
 
+/// The same words, give or take the spelling of a name: "Nancy" and "Nanci",
+/// "Ananci" and "à Nanci". Not when a number or a word that turns the meaning
+/// differs.
+fn same_words(a: &str, b: &str) -> bool {
+    const TURNS: &[&str] = &[
+        "non", "no", "not", "pas", "ne", "sans", "avec", "plus", "moins", "ni", "oui", "yes",
+        "stop", "un", "une", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf",
+        "dix", "bon", "mon", "ton", "son",
+    ];
+    let (a, b) = (word_keys(a), word_keys(b));
+    if a == b {
+        return true;
+    }
+    let telling = |words: &[String]| -> Vec<String> {
+        let tells =
+            |w: &&String| TURNS.contains(&w.as_str()) || w.chars().any(|c| c.is_ascii_digit());
+        words.iter().filter(tells).cloned().collect()
+    };
+    let plain = |words: &[String]| -> String {
+        let bare = |c| match c {
+            'à' | 'â' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' => 'i',
+            'ô' => 'o',
+            'ù' | 'û' => 'u',
+            'ç' => 'c',
+            c => c,
+        };
+        words.concat().chars().map(bare).collect()
+    };
+    let (la, lb) = (plain(&a), plain(&b));
+    let len = la.chars().count().min(lb.chars().count());
+    telling(&a) == telling(&b) && len >= 10 && edits(&la, &lb) <= (len / 10).min(2)
+}
+
+/// Letters to add, take out or replace to go from one to the other.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let here = (before + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            before = std::mem::replace(&mut row[j + 1], here);
+        }
+    }
+    row[b.len()]
+}
+
+/// Repeats what the user said, at the end of each turn.
+const REMINDER: &str = "(Their own words, to check against:";
+
+/// Whether a part of a turn describes the screen it was made with.
+fn of_the_screen(text: &str) -> bool {
+    [SCREEN_MARKER, REMINDER, "(screenshot is", "(No screenshot"]
+        .iter()
+        .any(|m| text.starts_with(m))
+}
+
+fn just_opened(name: &str) -> String {
+    format!(
+        "Just done for this request, as soon as it was heard: opened {name}. Do not open it \
+         again; go on from here with the rest of what they said."
+    )
+}
+
 fn words_equal(a: &str, b: &str) -> bool {
     word_keys(a) == word_keys(b)
 }
@@ -1809,7 +3019,7 @@ fn elide_old_screens(messages: &[ChatMessage]) -> Vec<ChatMessage> {
                 .content
                 .iter()
                 .filter(|p| !matches!(p, ContentPart::Image { .. }))
-                .filter(|p| !matches!(p, ContentPart::Text { text } if text.starts_with("(screenshot is")))
+                .filter(|p| !matches!(p, ContentPart::Text { text } if text.starts_with("(screenshot is") || text.starts_with(REMINDER)))
                 .map(|p| match p {
                     ContentPart::Text { text } if text.starts_with(SCREEN_MARKER) => {
                         ContentPart::Text { text: where_it_was(text) }

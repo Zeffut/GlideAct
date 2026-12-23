@@ -68,6 +68,19 @@
     refreshKeys();
   }
 
+  /** A pasted key is kept as soon as the field is left: no Save to forget. */
+  async function saveKey(name: string) {
+    const value = keys[name]?.trim();
+    if (!value) return;
+    try {
+      await api.setSecret(name, value);
+      keys[name] = "";
+      await refreshKeys();
+    } catch (e) {
+      saveError = `Key not saved: ${e}`;
+    }
+  }
+
   async function save() {
     if (!cfg) return;
     saveError = "";
@@ -88,7 +101,13 @@
 {#snippet key(name: string, label: string)}
   <label>
     <span>{label}</span>
-    <input type="password" autocomplete="off" placeholder={keySet[name] ? "Saved in the Keychain" : "Paste your key"} bind:value={keys[name]} />
+    <input
+      type="password"
+      autocomplete="off"
+      placeholder={keySet[name] ? "Saved in the Keychain" : "Paste your key"}
+      bind:value={keys[name]}
+      onchange={() => saveKey(name)}
+    />
   </label>
 {/snippet}
 

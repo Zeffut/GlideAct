@@ -70,6 +70,12 @@ enum Cmd {
         screenshot: Option<PathBuf>,
         #[arg(long, default_value_t = 400)]
         max_lines: usize,
+        /// Scroll to the first element whose name contains this text.
+        #[arg(long)]
+        reveal: Option<String>,
+        /// Set the slider found by `--reveal` to this value.
+        #[arg(long, requires = "reveal")]
+        set: Option<String>,
     },
     /// Show the fast-path decision for a request without acting.
     Decide {
@@ -175,6 +181,18 @@ async fn main() -> Result<()> {
             json,
             screenshot,
             max_lines,
+            reveal: Some(text),
+            set,
+        } => {
+            let _ = (json, screenshot, max_lines);
+            reveal(text, set).await
+        }
+        Cmd::Observe {
+            json,
+            screenshot,
+            max_lines,
+            reveal: None,
+            ..
         } => observe(*json, screenshot, *max_lines).await,
         Cmd::Decide { task, observation } => decide(cfg, task, observation).await,
         Cmd::Bench { runs, observation } => bench(cfg, *runs, observation).await,
@@ -262,11 +280,21 @@ async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBu
                 request_id,
                 description,
                 reason,
+                purchase,
             } => {
-                eprint!("⚠ {description} — {reason}. Proceed? [y/N] ");
+                let how = if purchase {
+                    "Type \"yes\" in full"
+                } else {
+                    "[y/N]"
+                };
+                eprint!("⚠ {description} — {reason}. Proceed? {how} ");
                 let _ = std::io::stderr().flush();
                 let line = stdin.next_line().await?.unwrap_or_default();
-                let approved = matches!(line.trim(), "y" | "Y" | "yes" | "o" | "oui");
+                let approved = match line.trim() {
+                    "yes" | "oui" => true,
+                    "y" | "Y" | "o" => !purchase,
+                    _ => false,
+                };
                 task.send(UserCommand::Confirm {
                     request_id,
                     approved,
@@ -289,6 +317,7 @@ async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBu
                 mark.height,
                 mark.label.map(|l| format!(": {l}")).unwrap_or_default()
             ),
+            AgentEvent::ClearMarks => eprintln!("◎ marks cleared"),
             AgentEvent::Paused { reason } => eprintln!("⏸ {reason}"),
             AgentEvent::Resumed => eprintln!("▶ resumed"),
             AgentEvent::Metrics { metrics: m } => tracing::info!(
@@ -317,6 +346,42 @@ async fn run(cfg: Config, task: &str, dry_run: bool, observation: &Option<PathBu
     Ok(())
 }
 
+/// Bring an element into sight and say where it went.
+async fn reveal(text: &str, set: &Option<String>) -> Result<()> {
+    let p = glide_platform::native()?;
+    let obs = p.perception.observe(ObserveOptions::default()).await?;
+    let named = |e: &&glide_core::observation::UiElement| {
+        (set.is_none() || e.role == "slider") && e.name.as_deref().is_some_and(|n| n.contains(text))
+    };
+    let e = obs
+        .beyond
+        .iter()
+        .find(named)
+        .or_else(|| obs.elements.iter().find(named));
+    let e = e.with_context(|| format!("nothing called `{text}`"))?;
+    let t = Instant::now();
+    let now = p.actuator.locate(e.id, &obs).await;
+    println!(
+        "{} (out of sight: {}): {:?} -> {:?} in {} ms",
+        e.label(),
+        obs.is_beyond(e.id),
+        e.frame,
+        now,
+        t.elapsed().as_millis()
+    );
+    if let Some(value) = set {
+        let action = Action::TypeText {
+            text: value.clone(),
+            target: Some(glide_core::action::Target::Element { element: e.id }),
+            submit: false,
+        };
+        let t = Instant::now();
+        let r = p.actuator.perform(&action, &obs, ActionSpeed::Fast).await;
+        println!("set to {value}: {r:?} in {} ms", t.elapsed().as_millis());
+    }
+    Ok(())
+}
+
 async fn observe(json: bool, screenshot: &Option<PathBuf>, max_lines: usize) -> Result<()> {
     let p = glide_platform::native()?;
     let obs = p
@@ -340,7 +405,13 @@ async fn observe(json: bool, screenshot: &Option<PathBuf>, max_lines: usize) -> 
     } else {
         print!("{}", obs.to_compact_text(max_lines));
     }
-    eprintln!("{} elements in {} ms", obs.elements.len(), obs.capture_ms);
+    print!("{}", obs.beyond_text(max_lines));
+    eprintln!(
+        "{} elements, {} out of sight, in {} ms",
+        obs.elements.len(),
+        obs.beyond.len(),
+        obs.capture_ms
+    );
     Ok(())
 }
 

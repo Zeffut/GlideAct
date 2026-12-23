@@ -5,3 +5,4 @@ apps/desktop/src-tauri/gen
 .env
 *.local.toml
 .DS_Store
+__pycache__

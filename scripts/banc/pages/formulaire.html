@@ -1,0 +1,15 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><title>Banc formulaire</title><script src="commun.js"></script>
+<style>body{font:16px sans-serif;max-width:640px;margin:40px auto}label{display:block;margin:14px 0}.liste{border:1px solid #999;padding:8px;width:220px;cursor:pointer}.choix{border:1px solid #999;width:236px}.choix div{padding:8px;cursor:pointer}</style>
+<h1>Livraison</h1>
+<form onsubmit="event.preventDefault();note('envoye',{nom:nom.value,mail:mail.value,date:date.value,pays:pays.value,livraison:document.querySelector('[name=l]:checked')?.value,creneau:c.textContent,cgu:cgu.checked});m.textContent='Demande enregistrée'">
+<label>Nom <input id="nom" required></label>
+<label>E-mail <input id="mail" type="email" required></label>
+<label>Date <input id="date" type="date"></label>
+<label>Pays <select id="pays"><option>France<option>Belgique<option>Suisse<option>Canada</select></label>
+<fieldset><legend>Livraison</legend><label><input type="radio" name="l" value="standard" checked> Standard</label><label><input type="radio" name="l" value="express"> Express</label></fieldset>
+<label>Créneau</label>
+<div class="liste" id="c" role="combobox" aria-expanded="false" aria-label="Créneau" tabindex="0" onclick="o.hidden=!o.hidden">Choisir</div>
+<div class="choix" id="o" role="listbox" hidden></div>
+<label><input type="checkbox" id="cgu"> J'accepte les conditions</label>
+<button>Valider</button><p id="m" role="status"></p></form>
+<script>for (const x of ["Matin","Après-midi","Soir"]){const d=document.createElement("div");d.textContent=x;d.setAttribute("role","option");d.onclick=()=>{c.textContent=x;o.hidden=true};o.append(d)}</script></html>

@@ -64,7 +64,8 @@ const LEADING_ON: &[&str] = &[
     "le", "la", "les", "l", "un", "une", "des", "du", "de", "d", "au", "aux", "à", "a", "en",
     "dans", "sur", "sous", "pour", "par", "avec", "et", "ou", "puis", "mon", "ma", "mes", "ton",
     "ta", "tes", "son", "sa", "ses", "ce", "cette", "ces", "qui", "que", "qu", "the", "an", "to",
-    "in", "on", "of", "for", "with", "and", "or", "then", "my", "your", "this", "that",
+    "in", "on", "of", "for", "with", "and", "or", "then", "my", "your", "this", "that", "tu", "je",
+    "j", "il", "i", "you",
 ];
 
 /// Words that announce the request rather than make it: "tu peux", "je
@@ -128,8 +129,9 @@ mod tests {
 
     #[test]
     fn announcing_a_request_is_not_making_one() {
-        assert_eq!(meaningful_words("Tu peux"), 1);
-        assert_eq!(meaningful_words("Tu peux me"), 1);
+        assert_eq!(meaningful_words("Tu peux"), 0);
+        assert_eq!(meaningful_words("Tu peux me"), 0);
+        assert_eq!(meaningful_words("Ok je veux que tu"), 1);
         assert_eq!(meaningful_words("Tu peux ouvrir Safari"), 4);
     }
 

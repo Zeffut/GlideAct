@@ -248,6 +248,7 @@ async fn quit_text_edit(live: &mut Live) -> Step {
                 target: Target::Element { element: b.id },
                 button: MouseButton::Left,
                 count: 1,
+                with: vec![],
             },
             None => keys(&["cmd", "q"]),
         };
@@ -593,6 +594,7 @@ async fn in_page(live: &mut Live, browser: &str) -> Step {
         target,
         button: MouseButton::Left,
         count: 1,
+        with: vec![],
     };
     let Some(button) = named(&live.see().await, "Appuie") else {
         return Err("no button".into());

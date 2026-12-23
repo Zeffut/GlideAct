@@ -17,10 +17,12 @@
   let level = $state(0);
   /** What the agent is doing, in a few words. */
   let doing = $state("");
-  let confirm = $state<{ request_id: number; description: string; reason: string } | null>(null);
+  let confirm = $state<{ request_id: number; description: string; reason: string; purchase: boolean } | null>(null);
   let question = $state<string | null>(null);
   let paused = $state<string | null>(null);
   let learned = $state<string | null>(null);
+  /** Annotations meant to stay are on the screen: offer to clear them. */
+  let drawn = $state(false);
   let result = $state<Result | null>(null);
   let missing = $state<MissingKeys>({ planner: null, voice: null });
   let lastEsc = 0;
@@ -56,6 +58,22 @@
     }
     return { ok: false, text };
   }
+
+  /** Long enough to read it at a glance; failures stay a bit longer. */
+  function readingMs(r: Result): number {
+    const ms = 2200 + 55 * r.text.length;
+    return Math.min(r.ok ? 7000 : 12000, Math.max(r.ok ? 2500 : 6000, ms));
+  }
+
+  // What the agent says goes away by itself: the overlay is a glance, not a page.
+  $effect(() => {
+    const r = result;
+    if (!r?.text || r.settings) return;
+    const t = setTimeout(() => {
+      if (result === r) result = null;
+    }, readingMs(r));
+    return () => clearTimeout(t);
+  });
 
   function reset() {
     doing = "";
@@ -96,15 +114,23 @@
         break;
       case "action":
         doing = say(e.description) ?? doing;
+        // It goes on: the question was answered.
+        question = null;
         // While the user is still talking, their words stay on screen.
         if (!listening) transcript = "";
         break;
       case "confirmation_required":
-        confirm = { request_id: e.request_id, description: e.description, reason: e.reason };
+        confirm = { request_id: e.request_id, description: e.description, reason: e.reason, purchase: e.purchase };
         break;
       case "question":
         question = e.question;
         if (mode === "typing") api.focusOverlay().then(() => inputEl?.focus());
+        break;
+      case "point_out":
+        if (e.mark.seconds <= 0) drawn = true;
+        break;
+      case "clear_marks":
+        drawn = false;
         break;
       case "preference_learned":
         learned = e.rule;
@@ -157,7 +183,11 @@
 
   async function onKey(e: KeyboardEvent) {
     if (confirm) {
-      if (e.key === "Enter") return void answerConfirm(true);
+      // Money leaves only on a click, never on a key meant for something else.
+      if (e.key === "Enter") {
+        if (confirm.purchase) return e.preventDefault();
+        return void answerConfirm(true);
+      }
       if (e.key === "Escape") return void answerConfirm(false);
     }
     if (e.key === "d" && e.metaKey) {
@@ -190,6 +220,8 @@
           case "final":
             listening = false;
             transcript = e.text;
+            // Said aloud, the answer replaces the question.
+            if (question && e.text.trim()) question = null;
             // The backend already started the task / redirected it; mirror it.
             if (!running) {
               reset();
@@ -259,6 +291,19 @@
     {:else}
       <span class="status" title={paused} data-tauri-drag-region>{status}</span>
     {/if}
+    {#if drawn}
+      <button
+        class="icon"
+        title="Clear the drawings"
+        aria-label="Clear the drawings"
+        onclick={() => {
+          drawn = false;
+          api.clearMarks();
+        }}
+      >
+        <svg viewBox="0 0 16 16"><path d="M3 11.5 8.5 6l3 3L6 14.5H3.5z M8.5 6 11 3.5l3 3L11.5 9 M7 14.5h6.5" /></svg>
+      </button>
+    {/if}
     <button
       class="stop"
       title={running ? "Stop (Esc Esc)" : "Close (Esc)"}
@@ -273,7 +318,7 @@
       <p class="muted">{confirm.reason}</p>
       <div class="row">
         <button onclick={() => answerConfirm(false)}>Don’t</button>
-        <button class="primary" onclick={() => answerConfirm(true)}>Allow</button>
+        <button class="primary" onclick={() => answerConfirm(true)}>{confirm.purchase ? "Place the order" : "Allow"}</button>
       </div>
     </div>
   {:else if question}

@@ -41,6 +41,7 @@ pub const FN: Modifier = Modifier {
 };
 
 pub const KEY_RETURN: u16 = 0x24;
+pub const KEY_ESCAPE: u16 = 0x35;
 pub const KEY_TAB: u16 = 0x30;
 
 /// Parse a modifier name.

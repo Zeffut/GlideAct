@@ -56,6 +56,7 @@ const RISKY_WORDS: &[&str] = &[
     "payer",
     "acheter",
     "commander",
+    "souscrire",
     "publier",
     "valider",
     "virement",
@@ -110,7 +111,7 @@ const RISKY_CHORDS: &[&[&str]] = &[
     &["shift", "delete"],
 ];
 
-fn contains_word(haystack: &str, word: &str) -> bool {
+pub(crate) fn contains_word(haystack: &str, word: &str) -> bool {
     let h = haystack.to_lowercase();
     h.match_indices(word).any(|(i, _)| {
         let before = h[..i].chars().next_back();
@@ -137,6 +138,112 @@ fn is_message_field(e: &UiElement) -> bool {
 }
 
 /// Zero-latency rule check. `focus` is the element that gets key presses.
+/// What a web page writes on the box that tells people from programs.
+const ROBOT_CHECKS: &[&str] = &[
+    "pas un robot",
+    "not a robot",
+    "no soy un robot",
+    "non sono un robot",
+    "kein roboter",
+    "não sou um robô",
+    "you are human",
+    "i am human",
+    "êtes humain",
+    "êtes un humain",
+    "je suis humain",
+    "captcha",
+];
+
+fn is_robot_check(e: &UiElement) -> bool {
+    let text = [e.name.as_deref(), e.description.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    ROBOT_CHECKS.iter().any(|w| text.contains(w))
+}
+
+/// Whether the action answers a check that a person is there.
+fn answers_robot_check(action: &Action, obs: &Observation, focus: Option<&UiElement>) -> bool {
+    match action {
+        Action::PressKeys { keys } => {
+            let presses =
+                |k: &String| matches!(k.to_lowercase().as_str(), "space" | "return" | "enter");
+            keys.last().is_some_and(presses) && focus.is_some_and(is_robot_check)
+        }
+        _ => action.targets().iter().any(|t| match t {
+            crate::action::Target::Element { element } => {
+                obs.element(*element).is_some_and(is_robot_check)
+            }
+            crate::action::Target::Point { x, y } => {
+                let at = crate::observation::Point { x: *x, y: *y };
+                let mut under = obs.elements.iter().filter(|e| e.frame.contains(at));
+                // The page around may bear the same words.
+                under.any(|e| e.is_interactive() && is_robot_check(e))
+            }
+        }),
+    }
+}
+
+/// A light click on what only holds a value: a box, a choice, a field, the
+/// "+" and "−" of a quantity. The judge has nothing to say about it.
+fn is_plain_control(action: &Action, obs: &Observation) -> bool {
+    const STEPPERS: &[&str] = &[
+        "augmenter",
+        "diminuer",
+        "increment",
+        "decrement",
+        "increase",
+        "decrease",
+        "plus",
+        "moins",
+        "minus",
+    ];
+    is_light_click(action, obs)
+        && action.targets().iter().all(|t| match t {
+            crate::action::Target::Element { element } => obs.element(*element).is_some_and(|e| {
+                let name = e.name.as_deref().unwrap_or_default().trim().to_lowercase();
+                matches!(
+                    e.role.as_str(),
+                    "radio" | "textfield" | "textarea" | "searchfield" | "combobox"
+                ) || STEPPERS.contains(&name.as_str())
+            }),
+            _ => false,
+        })
+}
+
+/// A plain click on a named element, with nothing in its name that commits to
+/// anything: at worst a wrong page or box, one click away from undone.
+pub(crate) fn is_light_click(action: &Action, obs: &Observation) -> bool {
+    let Action::Click {
+        target: crate::action::Target::Element { element },
+        button: crate::action::MouseButton::Left,
+        count: 0 | 1,
+        with,
+    } = action
+    else {
+        return false;
+    };
+    let name = obs.element(*element).and_then(|e| e.name.as_deref());
+    let committing = |n: &str| {
+        let more = [
+            "ok",
+            "yes",
+            "oui",
+            "confirm",
+            "confirmer",
+            "valider",
+            "call",
+            "appeler",
+        ];
+        RISKY_WORDS.iter().chain(&more).any(|w| contains_word(n, w))
+    };
+    with.is_empty()
+        && name.is_some_and(|n| !n.trim().is_empty() && !committing(n))
+        && crate::purchase::of(action, obs, None).is_none()
+}
+
 pub fn rule_check(
     action: &Action,
     obs: &Observation,
@@ -160,6 +267,13 @@ pub fn rule_check(
             return Verdict::Block(format!("{name} is in the blocked apps list"));
         }
     }
+    if answers_robot_check(action, obs, focus) {
+        return Verdict::Block(
+            "this checks that a person is there, only the user may answer it: \
+             ask them to with ask_user, and go on once they have"
+                .into(),
+        );
+    }
     if !cfg.confirm_irreversible {
         return Verdict::Allow;
     }
@@ -172,7 +286,16 @@ pub fn rule_check(
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" ");
-                    if let Some(w) = RISKY_WORDS.iter().find(|w| contains_word(&text, w)) {
+                    // Ticking "Pay the rent" in a list pays nothing, and
+                    // ticking again undoes it. The judge still has its say.
+                    let toggle = matches!(e.role.as_str(), "checkbox" | "radio" | "switch");
+                    // The "clear" key of a calculator only starts over.
+                    let calculator = obs
+                        .app
+                        .as_ref()
+                        .is_some_and(|a| a.bundle_id.as_deref() == Some("com.apple.calculator"));
+                    let risky = RISKY_WORDS.iter().find(|w| contains_word(&text, w));
+                    if let Some(w) = risky.filter(|_| !toggle && !calculator) {
                         return Verdict::Confirm(format!("{} looks irreversible ({w})", e.label()));
                     }
                 }
@@ -288,7 +411,8 @@ impl SafetyGate {
         }
         // Only actions that can commit something are worth a judge call.
         let worth_asking = match action {
-            Action::Click { .. } | Action::SelectMenu { .. } => true,
+            Action::Click { .. } => !is_plain_control(action, obs),
+            Action::SelectMenu { .. } => true,
             Action::TypeText { submit, .. } => *submit,
             Action::PressKeys { keys } => keys
                 .iter()
@@ -298,6 +422,21 @@ impl SafetyGate {
         };
         let Some(judge) = self.judge.as_ref().filter(|_| worth_asking) else {
             return Verdict::Allow;
+        };
+        // The rules left it to the judge: without an answer, ask the user.
+        let unjudged = || {
+            let named = action.targets().iter().find_map(|t| match t {
+                crate::action::Target::Element { element } => {
+                    let e = obs.element(*element)?;
+                    let name = e.name.as_deref().unwrap_or_default();
+                    let risky = RISKY_WORDS.iter().any(|w| contains_word(name, w));
+                    risky.then(|| e.label())
+                }
+                _ => None,
+            });
+            named.map_or(Verdict::Allow, |label| {
+                Verdict::Confirm(format!("{label} may be irreversible"))
+            })
         };
         let state = format!(
             "User request: {goal}\nProposed action: {}\nFocused element: {}\n\nScreen:\n{}",
@@ -309,9 +448,12 @@ impl SafetyGate {
         q.insert(
             "irreversible".to_string(),
             Question::yes_no(
-                "Would performing the proposed action, right now, send a message or email, publish \
-                 or post content, delete data, submit a form, make a purchase or payment, or cause \
-                 another effect that cannot easily be undone?",
+                "Would performing the proposed action, right now, send or submit something to \
+                 someone else (a message, an order, an application, a form), publish content, \
+                 delete data, pay or buy, or have another effect the user cannot simply undo \
+                 themselves? Adding, ticking, selecting or changing an item that can be removed \
+                 or changed back in the same place does not count. Neither does putting an item in \
+                 a cart, basket or bag, which is paid for later on another screen.",
             ),
         );
         match tokio::time::timeout(self.timeout, judge.judge(&state, q)).await {
@@ -328,11 +470,11 @@ impl SafetyGate {
             }
             Ok(Err(e)) => {
                 tracing::warn!("safety judge failed, rules only: {e}");
-                Verdict::Allow
+                unjudged()
             }
             Err(_) => {
                 tracing::warn!("safety judge timed out, rules only");
-                Verdict::Allow
+                unjudged()
             }
         }
     }
@@ -353,6 +495,7 @@ mod tests {
             target: Target::Element { element: id },
             button: MouseButton::Left,
             count: 1,
+            with: vec![],
         }
     }
 
@@ -363,6 +506,97 @@ mod tests {
         assert!(matches!(check(&click(2), &obs, &cfg), Verdict::Confirm(_))); // Send
         assert!(matches!(check(&click(3), &obs, &cfg), Verdict::Confirm(_))); // Delete
         assert_eq!(check(&click(4), &obs, &cfg), Verdict::Allow); // To:
+    }
+
+    #[test]
+    fn a_plus_button_needs_no_judge_but_a_box_does() {
+        let mut o = crate::observation::tests::sample();
+        for (role, name, plain) in [
+            ("button", "Augmenter", true),
+            ("radio", "Express", true),
+            ("button", "Suivant", false),
+            // Some order buttons say they are boxes.
+            ("checkbox", "Express", false),
+            ("radio", "Payer", false),
+        ] {
+            let e = o.elements.iter_mut().find(|e| e.id == 3).unwrap();
+            (e.role, e.name) = (role.into(), Some(name.into()));
+            assert_eq!(is_plain_control(&click(3), &o), plain, "{role} {name}");
+        }
+    }
+
+    #[test]
+    fn a_light_click_commits_to_nothing() {
+        let mut o = crate::observation::tests::sample();
+        let light = |o: &Observation| is_light_click(&click(3), o);
+        for (name, expected) in [
+            ("Express", true),
+            ("Send", false),
+            ("Payer le loyer", false),
+            ("Place order", false),
+            ("Valider", false),
+            ("", false),
+        ] {
+            let e = o.elements.iter_mut().find(|e| e.id == 3).unwrap();
+            e.name = Some(name.into());
+            assert_eq!(light(&o), expected, "{name}");
+        }
+        let keys = Action::PressKeys {
+            keys: vec!["return".into()],
+        };
+        assert!(!is_light_click(&keys, &o));
+    }
+
+    #[test]
+    fn ticking_a_box_is_not_doing_what_it_says() {
+        let mut obs = sample();
+        let cfg = SafetyConfig::default();
+        obs.elements[2].name = Some("Payer le loyer".into());
+        assert!(matches!(check(&click(2), &obs, &cfg), Verdict::Confirm(_)));
+        obs.elements[2].role = "checkbox".into();
+        assert_eq!(check(&click(2), &obs, &cfg), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_calculator_can_be_cleared() {
+        let mut obs = sample();
+        let cfg = SafetyConfig::default();
+        obs.elements[2].name = Some("Tout effacer".into());
+        assert!(matches!(check(&click(2), &obs, &cfg), Verdict::Confirm(_)));
+        obs.app.as_mut().unwrap().bundle_id = Some("com.apple.calculator".into());
+        assert_eq!(check(&click(2), &obs, &cfg), Verdict::Allow);
+    }
+
+    #[test]
+    fn robot_checks_are_left_to_the_user() {
+        let mut obs = sample();
+        // Whatever the settings.
+        let cfg = SafetyConfig {
+            confirm_irreversible: false,
+            ..Default::default()
+        };
+        assert_eq!(check(&click(2), &obs, &cfg), Verdict::Allow);
+        obs.elements[2].role = "checkbox".into();
+        obs.elements[2].name = Some("Je ne suis pas un robot".into());
+        let blocked = |a: &Action| matches!(check(a, &obs, &cfg), Verdict::Block(_));
+        assert!(blocked(&click(2)));
+        let at = obs.elements[2].frame.center();
+        assert!(blocked(&Action::Click {
+            target: crate::action::Target::Point { x: at.x, y: at.y },
+            button: Default::default(),
+            count: 1,
+            with: vec![],
+        }));
+        let space = Action::PressKeys {
+            keys: vec!["space".into()],
+        };
+        let focus = obs.element(2);
+        assert!(matches!(
+            rule_check(&space, &obs, focus, &cfg),
+            Verdict::Block(_)
+        ));
+        obs.elements[2].name = Some("Robot aspirateur".into());
+        assert_eq!(check(&click(2), &obs, &cfg), Verdict::Allow);
     }
 
     #[test]

@@ -71,6 +71,12 @@ extern "C" {
         attribute: CFStringRef,
         settable: *mut Boolean,
     ) -> AXError;
+    pub fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> AXError;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;

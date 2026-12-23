@@ -289,6 +289,30 @@ struct Window {
     title: Option<String>,
     frame: Rect,
     on_screen: bool,
+    alpha: f64,
+}
+
+/// Layer of the windows menus are drawn in.
+const MENU_LAYER: i32 = 101;
+
+/// Menus of an app on the screen, those fading out included: until they are
+/// gone, a click anywhere else only closes them.
+pub fn menus(pid: i32) -> Vec<Rect> {
+    popups(pid, |layer| layer == MENU_LAYER, 0.0)
+}
+
+/// What an app shows above its windows and its menus, such as the suggestions
+/// of a browser under a field.
+pub fn bubbles(pid: i32) -> Vec<Rect> {
+    popups(pid, |layer| layer > MENU_LAYER, 0.9)
+}
+
+fn popups(pid: i32, layer: impl Fn(i32) -> bool, alpha: f64) -> Vec<Rect> {
+    windows(kCGWindowListOptionOnScreenOnly, |_, l| layer(l))
+        .into_iter()
+        .filter(|w| w.pid == pid && w.alpha > alpha)
+        .map(|w| w.frame)
+        .collect()
 }
 
 /// pid and name of the owner of every normal window, front to back.
@@ -297,8 +321,37 @@ fn window_owners(options: u32) -> Vec<(i32, String)> {
     windows.map(|w| (w.pid, w.app)).collect()
 }
 
+/// Processes whose windows ask the user to allow something, unlock or open a
+/// downloaded app. The answer is theirs alone.
+const SYSTEM_PROMPTS: [&str; 4] = [
+    "UserNotificationCenter",
+    "SecurityAgent",
+    "coreautha",
+    "CoreServicesUIAgent",
+];
+
+pub fn is_system_prompt(app: &str) -> bool {
+    SYSTEM_PROMPTS.contains(&app)
+}
+
+/// Where the system is asking the user something on the screen.
+pub fn system_prompts() -> Vec<Rect> {
+    windows(kCGWindowListOptionOnScreenOnly, |app, _| {
+        is_system_prompt(app)
+    })
+    .into_iter()
+    .map(|w| w.frame)
+    .collect()
+}
+
 /// Every normal window, front to back.
 fn normal_windows(options: u32) -> Vec<Window> {
+    // Layer 0 = normal windows; menus, the Dock and overlays sit above.
+    windows(options, |_, layer| layer == 0)
+}
+
+/// The windows whose app and layer are wanted, front to back.
+fn windows(options: u32, wanted: impl Fn(&str, i32) -> bool) -> Vec<Window> {
     // SAFETY: returns a +1 array of dictionaries (or null), front to back.
     let windows: CFArray<CFDictionary<CFString, CFType>> = unsafe {
         let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID);
@@ -312,6 +365,7 @@ fn normal_windows(options: u32) -> Vec<Window> {
     let layer_key = CFString::from_static_string("kCGWindowLayer");
     let title_key = CFString::from_static_string("kCGWindowName");
     let bounds_key = CFString::from_static_string("kCGWindowBounds");
+    let alpha_key = CFString::from_static_string("kCGWindowAlpha");
     // Only there for the windows on this Space that are not hidden.
     let on_screen_key = CFString::from_static_string("kCGWindowIsOnscreen");
     let sides = ["X", "Y", "Width", "Height"].map(CFString::from_static_string);
@@ -335,11 +389,13 @@ fn normal_windows(options: u32) -> Vec<Window> {
     };
     windows
         .iter()
-        // Layer 0 = normal windows; menus, the Dock and overlays sit above.
-        .filter(|w| number(w, &layer_key) == Some(0))
         .filter_map(|w| {
-            let pid = number(&w, &pid_key).filter(|&pid| pid > 0)?;
+            let layer = number(&w, &layer_key)?;
             let name = w.find(&name_key)?.downcast::<CFString>()?.to_string();
+            if !wanted(&name, layer) {
+                return None;
+            }
+            let pid = number(&w, &pid_key).filter(|&pid| pid > 0)?;
             let title = w
                 .find(&title_key)
                 .and_then(|t| t.downcast::<CFString>())
@@ -349,6 +405,10 @@ fn normal_windows(options: u32) -> Vec<Window> {
                 app: plain_spaces(&name),
                 title: title.filter(|t| !t.is_empty()),
                 frame: frame(&w).unwrap_or_default(),
+                alpha: w
+                    .find(&alpha_key)
+                    .and_then(|v| v.downcast::<CFNumber>()?.to_f64())
+                    .unwrap_or(1.0),
                 on_screen: w
                     .find(&on_screen_key)
                     .and_then(|v| v.downcast::<CFBoolean>())
@@ -440,6 +500,25 @@ pub fn is_gecko(pid: i32) -> bool {
         .is_some_and(|dir| dir.join("XUL").exists())
 }
 
+/// Whether `pid` is a browser built on Chromium, whatever its name: they all
+/// ship Chromium's crash reporter inside their framework.
+pub fn is_chromium(pid: i32) -> bool {
+    executable_path(pid)
+        .as_deref()
+        .and_then(|exe| exe.parent()?.parent())
+        .is_some_and(has_chromium)
+}
+
+fn has_chromium(contents: &Path) -> bool {
+    std::fs::read_dir(contents.join("Frameworks")).is_ok_and(|dir| {
+        dir.flatten().any(|f| {
+            f.path()
+                .join("Versions/Current/Helpers/chrome_crashpad_handler")
+                .exists()
+        })
+    })
+}
+
 /// Bring the application `pid` to the front (gives it keyboard focus).
 /// Used by the desktop app to hand focus back to the user's app after the
 /// overlay took it for typing.
@@ -462,6 +541,26 @@ pub fn activate(pid: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chromium_browser_is_known_by_what_it_ships() {
+        let contents = std::env::temp_dir().join(format!("glide-chromium-{}", std::process::id()));
+        let helpers = contents.join("Frameworks/Some Framework.framework/Versions/Current/Helpers");
+        std::fs::create_dir_all(&helpers).unwrap();
+        assert!(!has_chromium(&contents));
+        std::fs::write(helpers.join("chrome_crashpad_handler"), "").unwrap();
+        assert!(has_chromium(&contents));
+        std::fs::remove_dir_all(&contents).unwrap();
+    }
+
+    #[test]
+    #[ignore = "depends on this Mac"]
+    fn live_system_prompts() {
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            println!("{:?} in {} µs", system_prompts(), t.elapsed().as_micros());
+        }
+    }
 
     #[test]
     #[ignore = "depends on this Mac"]

@@ -28,6 +28,8 @@ pub struct AnthropicModel {
     max_tokens: u32,
     vision: bool,
     effort: Option<String>,
+    /// The API refused `thinking: between_tools` once: no longer sent.
+    thinks_anyway: std::sync::atomic::AtomicBool,
 }
 
 impl AnthropicModel {
@@ -52,6 +54,7 @@ impl AnthropicModel {
             max_tokens,
             vision,
             effort,
+            thinks_anyway: Default::default(),
         })
     }
 
@@ -74,17 +77,41 @@ impl LanguageModel for AnthropicModel {
     }
 
     async fn stream(&self, req: ModelRequest) -> Result<BoxStream<'static, Result<ModelEvent>>> {
-        let body = build_body(&self.model, self.max_tokens, self.effort.as_deref(), &req);
-        let resp = self
-            .request(reqwest::Method::POST, "/v1/messages")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| Error::Connection(format!("anthropic request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(error_for_status("anthropic", resp).await);
+        use std::sync::atomic::Ordering;
+        let mut body = build_body(&self.model, self.max_tokens, self.effort.as_deref(), &req);
+        if self.thinks_anyway.load(Ordering::Relaxed) {
+            if let Some(b) = body.as_object_mut() {
+                b.remove("thinking");
+            }
         }
-        Ok(drive(resp, AnthropicMapper::default()))
+        loop {
+            let resp = self
+                .request(reqwest::Method::POST, "/v1/messages")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| Error::Connection(format!("anthropic request failed: {e}")))?;
+            if resp.status().is_success() {
+                return Ok(drive(resp, AnthropicMapper::default()));
+            }
+            let err = error_for_status("anthropic", resp).await;
+            // Turning thinking off is the newest part of the request: if the
+            // API will not have it, go on without it rather than fail.
+            let refused =
+                matches!(&err, Error::Model(m) if m.contains("HTTP 400") && m.contains("thinking"));
+            let dropped = refused
+                && body
+                    .as_object_mut()
+                    .and_then(|b| b.remove("thinking"))
+                    .is_some();
+            if !dropped {
+                return Err(err);
+            }
+            tracing::warn!(
+                "anthropic: thinking cannot be turned off here ({err}); going on with it"
+            );
+            self.thinks_anyway.store(true, Ordering::Relaxed);
+        }
     }
 
     async fn warm_up(&self) {
@@ -95,6 +122,18 @@ impl LanguageModel for AnthropicModel {
         if let Err(e) = r {
             tracing::debug!("anthropic warm-up failed: {e}");
         }
+    }
+}
+
+/// The `thinking` setting that turns thinking off, for the models that think
+/// unless told not to and accept to be told.
+fn no_thinking(model: &str) -> Option<&'static str> {
+    if model.starts_with("claude-sonnet-5-5") {
+        Some("between_tools")
+    } else if model.starts_with("claude-haiku-5-5") {
+        Some("disabled")
+    } else {
+        None
     }
 }
 
@@ -134,6 +173,33 @@ pub(crate) fn build_body(
     if let Some(effort) = effort {
         body["output_config"] = json!({ "effort": effort });
         body["max_tokens"] = json!(max_tokens.saturating_add(THINKING_ROOM));
+        // Each step is one quick decision: no thinking before or between the
+        // calls, which is the first token sooner. Accepted up to `high`.
+        if let Some(off) =
+            no_thinking(model).filter(|_| matches!(effort, "low" | "medium" | "high"))
+        {
+            body["thinking"] = json!({"type": off});
+        }
+    }
+    // `tool_choice: any` would save Haiku the sentence it sometimes writes
+    // before acting, but it then picks wrong options where it has to compare.
+    // The history up to the previous turn is the same in the next request
+    // (only the latest screen changes): cache it, so that each step reads
+    // only what is new. The system prompt and the tools take two breakpoints.
+    let users: Vec<usize> = req
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::User)
+        .map(|(i, _)| i)
+        .collect();
+    if let Some(&i) = users.iter().rev().nth(1) {
+        if let Some(last) = body["messages"][i]["content"]
+            .as_array_mut()
+            .and_then(|c| c.last_mut())
+        {
+            last["cache_control"] = json!({"type": "ephemeral"});
+        }
     }
     if !req.system.is_empty() {
         body["system"] = json!([{
@@ -553,9 +619,90 @@ data: {"type":"message_stop"}
         assert_eq!(last[2]["source"]["media_type"], "image/png");
         assert_eq!(b["messages"][1]["content"][0]["input"]["element"], 1);
 
+        assert!(b.get("thinking").is_none());
+        // The earlier user turn is cached for the next request, not the last.
+        assert_eq!(
+            b["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert!(last[2].get("cache_control").is_none());
+
         let b = build_body("claude-sonnet-5-5", 2048, Some("low"), &req);
         assert_eq!(b["output_config"]["effort"], "low");
         assert_eq!(b["max_tokens"], 2048 + THINKING_ROOM);
+        assert_eq!(b["thinking"]["type"], "between_tools");
+        let b = build_body("claude-opus-5-5", 2048, Some("low"), &req);
+        assert!(b.get("thinking").is_none());
+    }
+
+    /// A server that refuses `thinking` once, then answers; returns the bodies.
+    fn refusing_server() -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (c, _) = server.accept().unwrap();
+                let mut r = BufReader::new(c);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let mut c = r.into_inner();
+                if body.contains("between_tools") {
+                    let msg =
+                        r#"{"error":{"message":"thinking.type: between_tools is not supported"}}"#;
+                    let _ = write!(c, "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{msg}", msg.len());
+                } else {
+                    let sse = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{sse}", sse.len());
+                }
+                bodies.push(body);
+                if !bodies.last().unwrap().contains("between_tools") {
+                    break;
+                }
+            }
+            bodies
+        });
+        (url, handle)
+    }
+
+    #[tokio::test]
+    async fn goes_on_thinking_where_it_cannot_be_turned_off() {
+        let (url, server) = refusing_server();
+        let m = AnthropicModel::new(
+            "k".into(),
+            "claude-sonnet-5-5".into(),
+            Some(url),
+            512,
+            true,
+            None,
+        )
+        .unwrap();
+        let req = ModelRequest {
+            system: "s".into(),
+            messages: vec![ChatMessage::user_text("hi")],
+            tools: vec![],
+            max_tokens: 0,
+            temperature: None,
+        };
+        assert!(m.stream(req).await.is_ok());
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("between_tools"));
+        assert!(!bodies[1].contains("thinking"));
+        assert!(m.thinks_anyway.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

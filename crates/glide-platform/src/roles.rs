@@ -12,6 +12,8 @@ pub fn normalize_role(role: &str, subrole: Option<&str>) -> String {
         Some("AXSwitch") => return "switch".into(),
         Some("AXTabButton") => return "tab".into(),
         Some("AXSecureTextField") => return "textfield".into(),
+        // Of a web page.
+        Some("AXApplicationDialog" | "AXApplicationAlertDialog") => return "dialog".into(),
         _ => {}
     }
     let known = match role {

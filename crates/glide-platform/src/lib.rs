@@ -63,6 +63,18 @@ pub fn frontmost_app_pid() -> Option<i32> {
     }
 }
 
+/// Process id of the app whose window is on top, this one left aside.
+pub fn front_window_pid() -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::app::front_window_pid()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Names of the user's apps, the most likely to be mentioned first: those
 /// open, then those installed.
 pub fn app_names() -> Vec<String> {

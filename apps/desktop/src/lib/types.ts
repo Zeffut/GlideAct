@@ -13,7 +13,7 @@ export interface StepMetrics {
   actions: number;
 }
 
-export type MarkShape = "circle" | "arrow" | "marker" | "box";
+export type MarkShape = "circle" | "arrow" | "underline" | "marker" | "box" | "note";
 
 /** Drawn over the screen; the rectangle is in screen points. */
 export type Mark = {
@@ -35,11 +35,12 @@ export type AgentEvent =
   | { type: "thinking"; delta: string }
   | { type: "action"; step: number; description: string; route: Route }
   | { type: "action_failed"; description: string; error: string }
-  | { type: "confirmation_required"; request_id: number; description: string; reason: string }
+  | { type: "confirmation_required"; request_id: number; description: string; reason: string; purchase: boolean }
   | { type: "paused"; reason: string }
   | { type: "resumed" }
   | { type: "question"; question: string }
   | { type: "point_out"; mark: Mark }
+  | { type: "clear_marks" }
   | { type: "preference_learned"; rule: string }
   | { type: "metrics"; metrics: StepMetrics }
   | { type: "finished"; summary: string; steps: number; elapsed_ms: number }

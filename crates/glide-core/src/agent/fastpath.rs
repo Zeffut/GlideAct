@@ -28,7 +28,8 @@ const ROUTES: &[(&str, &str)] = &[
     (
         "click",
         "The request is fully satisfied by clicking exactly ONE element that is visible on the screen \
-         right now (button, link, tab, menu item, checkbox, list item...).",
+         right now (button, link, tab, menu item, checkbox, list item...). Not when the click only opens \
+         the thing and more is needed there, such as adding a product to a cart from the link to its page.",
     ),
     ("scroll_down", "The request is only to scroll down."),
     ("scroll_up", "The request is only to scroll up."),
@@ -101,9 +102,12 @@ pub fn questions(obs: &Observation) -> BTreeMap<String, Question> {
     q.insert(
         "irreversible".into(),
         Question::yes_no(
-            "Would carrying out the user's request on this screen send a message or email, publish or \
-             post content, delete data, submit a form, make a purchase or payment, or cause another \
-             effect that cannot easily be undone?",
+            "Would carrying out the user's request on this screen send or submit something to someone \
+             else (a message, an order, an application, a form), publish content, delete data, pay or \
+             buy, or have another effect the user cannot simply undo themselves? Adding, ticking, \
+             selecting or changing an item that can be removed or changed back in the same place does \
+             not count. Neither does putting an item in a cart, basket or bag, which is paid for later \
+             on another screen.",
         ),
     );
     let cands = candidates(obs);
@@ -146,6 +150,7 @@ pub fn interpret(answers: &BTreeMap<String, Answer>, min_confidence: f32) -> Opt
                 target: Target::Element { element },
                 button: MouseButton::Left,
                 count: 1,
+                with: vec![],
             },
             confidence: route_conf.min(el_conf),
             p_irreversible,

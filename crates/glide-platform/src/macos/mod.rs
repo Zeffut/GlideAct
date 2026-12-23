@@ -28,6 +28,10 @@ impl Perception for MacPerception {
         app::default_browser()
     }
 
+    fn apps(&self) -> Vec<String> {
+        app::app_names()
+    }
+
     fn surroundings(&self) -> Option<String> {
         app::surroundings()
     }
@@ -65,11 +69,14 @@ impl Perception for MacPerception {
             },
             None => None,
         };
-        Ok(Observation {
+        let mut obs = Observation {
             screen,
             app: snap.app,
             window_title: snap.window_title,
             elements: snap.elements,
+            beyond: snap.beyond,
+            serial: snap.serial,
+            dialog: None,
             menus: snap.menus,
             other_windows: snap.other_windows,
             url: snap.url,
@@ -79,8 +86,15 @@ impl Perception for MacPerception {
             running_apps,
             screenshot,
             cursor,
-            capture_ms: start.elapsed().as_millis() as u64,
-        })
+            capture_ms: 0,
+        };
+        if let Some(dialog) = snap.dialog {
+            obs.keep_dialog(dialog);
+        }
+        obs.tidy_lists();
+        obs.name_rows();
+        obs.capture_ms = start.elapsed().as_millis() as u64;
+        Ok(obs)
     }
 }
 

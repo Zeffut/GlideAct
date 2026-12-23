@@ -1,0 +1,6 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><title>Banc tâches</title><script src="commun.js"></script><style>body{font:16px sans-serif;margin:40px}li{margin:8px}input[type=range]{width:400px}.haut{float:right}</style>
+<div class="haut"><button onclick="note('partage',1)">Partager</button> <button onclick="note('export',1)">Exporter</button></div>
+<h1>Tâches</h1><ul id="l"></ul><label>Volume <input type="range" id="v" min="0" max="100" value="20" oninput="note('volume',+this.value);s.textContent=this.value"></label> <span id="s">20</span>
+<p><input id="n" aria-label="Nouvelle tâche" placeholder="Nouvelle tâche"> <button onclick="ajoute(n.value,'normal');note('nouvelle',n.value);n.value=''">Ajouter</button></p>
+<script>function ajoute(x,p){const i=document.createElement("li");i.innerHTML=`<label><input type="checkbox"> </label><b></b>`;i.querySelector("label").append(x);i.querySelector("b").textContent=" "+p;i.querySelector("input").onchange=()=>note("cochees",[...document.querySelectorAll("li")].filter(y=>y.querySelector("input").checked).map(y=>y.querySelector("label").textContent.trim()));l.append(i)}
+for(const [x,p] of [["Appeler le plombier","urgent"],["Arroser les plantes","normal"],["Payer le loyer","urgent"],["Ranger le bureau","normal"],["Rendre le dossier","urgent"]])ajoute(x,p)</script></html>

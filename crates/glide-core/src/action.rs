@@ -45,6 +45,9 @@ pub enum Action {
         button: MouseButton,
         #[serde(default = "one")]
         count: u8,
+        /// Modifier keys held down during the click, such as `cmd`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<String>,
     },
     /// Type text, optionally clicking a target first to focus it.
     TypeText {
@@ -123,7 +126,9 @@ impl Action {
                 target,
                 button,
                 count,
+                with,
             } => {
+                let held: String = with.iter().map(|k| format!("{k}+")).collect();
                 let kind = match (count, button) {
                     (2, _) => "double-click",
                     (3, _) => "triple-click",
@@ -131,7 +136,7 @@ impl Action {
                     (_, MouseButton::Middle) => "middle-click",
                     _ => "click",
                 };
-                format!("{kind} {}", t(target))
+                format!("{held}{kind} {}", t(target))
             }
             Action::TypeText {
                 text,
@@ -190,7 +195,8 @@ mod tests {
             Action::Click {
                 target: Target::Element { element: 2 },
                 button: MouseButton::Left,
-                count: 1
+                count: 1,
+                with: vec![],
             }
         );
         let p: Action =
@@ -212,6 +218,7 @@ mod tests {
             target: Target::Element { element: 2 },
             button: MouseButton::Left,
             count: 1,
+            with: vec![],
         };
         assert_eq!(a.describe(Some(&obs)), "click button \"Send\"");
         let p = Target::Element { element: 2 }.resolve(&obs).unwrap();

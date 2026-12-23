@@ -172,6 +172,7 @@ mod tests {
         Observation {
             window_title: Some(title.into()),
             elements: vec![UiElement {
+                about: None,
                 id: 0,
                 parent: None,
                 depth: 0,
@@ -187,6 +188,7 @@ mod tests {
                 },
                 enabled: true,
                 focused: false,
+                selected: false,
             }],
             ..Default::default()
         }
@@ -226,12 +228,14 @@ mod tests {
             target: Target::Element { element: 0 },
             button: MouseButton::Left,
             count: 1,
+            with: vec![],
         };
         m.perform(&click, &o, ActionSpeed::Fast).await.unwrap();
         let bad = Action::Click {
             target: Target::Element { element: 9 },
             button: MouseButton::Left,
             count: 1,
+            with: vec![],
         };
         assert!(m.perform(&bad, &o, ActionSpeed::Fast).await.is_err());
         m.fail_next_action("boom");

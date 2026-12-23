@@ -47,6 +47,14 @@ pub enum VoiceEvent {
     Partial {
         text: String,
     },
+    /// The user has just gone quiet: a quick transcript of all they said. Most
+    /// often it is the whole sentence; `Final` follows with the careful one,
+    /// or `Partial`s if they go on.
+    Pause {
+        text: String,
+    },
+    /// The user goes on after a `Pause`, in the same sentence.
+    Resumed,
     /// Transcript of a complete utterance.
     Final {
         text: String,
@@ -66,6 +74,8 @@ pub struct SessionOptions {
     /// Language hint for the STT (`None` = backend default).
     pub language: Option<String>,
     pub partial_interval_ms: u64,
+    /// Emit [`VoiceEvent::Pause`]: one more transcription per silence.
+    pub quick_pause: bool,
     /// Utterances shorter than this are dropped without calling the STT.
     pub min_utterance_ms: u64,
     /// Utterances are force-ended after this long.
@@ -84,6 +94,7 @@ impl Default for SessionOptions {
             vad: VadConfig::default(),
             language: None,
             partial_interval_ms: 700,
+            quick_pause: false,
             min_utterance_ms: 250,
             max_utterance_ms: 30_000,
             keep_trailing_silence_ms: 200,
@@ -105,6 +116,9 @@ impl SessionOptions {
                 glide_core::config::SttEngine::Local => 400,
                 glide_core::config::SttEngine::Api => 700,
             },
+            quick_pause: cfg.stt.engine == glide_core::config::SttEngine::Local,
+            // The sooner the silence counts, the sooner the agent starts.
+            keep_trailing_silence_ms: 160,
             ..Self::default()
         }
     }
@@ -221,6 +235,10 @@ enum SttResult {
         id: u64,
         text: glide_core::Result<String>,
     },
+    Pause {
+        id: u64,
+        text: String,
+    },
     Final {
         text: glide_core::Result<String>,
     },
@@ -233,6 +251,8 @@ struct Utterance {
     last_partial_text: Option<String>,
     /// Transcription started at a silence, and the number of samples it covers.
     early: Option<(usize, JoinHandle<glide_core::Result<String>>)>,
+    /// A `Pause` was sent and nothing was said since.
+    paused: bool,
 }
 
 impl Drop for Utterance {
@@ -324,6 +344,11 @@ impl Core {
                 }
                 VadOutput::Speech => {
                     self.append(&frame).await;
+                    let quiet = self.vad.silent_frames() > 0;
+                    let paused = self.utt.as_mut().map(|u| &mut u.paused);
+                    if !quiet && paused.is_some_and(std::mem::take) {
+                        self.emit(VoiceEvent::Resumed).await;
+                    }
                     self.maybe_early_final();
                 }
                 VadOutput::End {
@@ -370,6 +395,7 @@ impl Core {
             last_partial_launch: 0,
             last_partial_text: None,
             early: None,
+            paused: false,
         });
         self.emit(VoiceEvent::SpeechStarted).await;
         self.maybe_partial();
@@ -437,7 +463,21 @@ impl Core {
         }
         let wav = encode_wav(&u.samples, SAMPLE_RATE);
         let (stt, lang) = (self.stt.clone(), self.opts.language.clone());
-        let task = tokio::spawn(async move { stt.transcribe(wav, lang.as_deref()).await });
+        let quick = self
+            .opts
+            .quick_pause
+            .then(|| (u.id, self.results_tx.clone()));
+        let task = tokio::spawn(async move {
+            if let Some((id, tx)) = quick {
+                let t = std::time::Instant::now();
+                if let Ok(text) = stt.transcribe_partial(wav.clone(), lang.as_deref()).await {
+                    let ms = t.elapsed().as_millis() as u64;
+                    tracing::debug!(ms, "voice: pause {text:?}");
+                    let _ = tx.send(SttResult::Pause { id, text });
+                }
+            }
+            stt.transcribe(wav, lang.as_deref()).await
+        });
         u.early = Some((u.samples.len(), task));
     }
 
@@ -514,6 +554,30 @@ impl Core {
                         }
                     }
                     Err(e) => tracing::debug!("partial transcription failed: {e}"),
+                }
+            }
+            SttResult::Pause { id, text } => {
+                let Some(text) = clean_transcript(&text) else {
+                    return;
+                };
+                let unfinished = crate::sounds_unfinished(&text);
+                let quiet = match self.utt.as_mut().filter(|u| u.id == id) {
+                    Some(u) => {
+                        u.last_partial_text = Some(text.clone());
+                        let extra = if unfinished { UNFINISHED_EXTRA_MS } else { 0 };
+                        self.vad.set_end_ms(self.opts.vad.end_ms + extra);
+                        self.vad.silent_frames() > 0
+                    }
+                    // Ended meanwhile, and its final transcript is on its way.
+                    None => self.utt.is_none() && self.pending_finals > 0 && id + 1 == self.next_id,
+                };
+                if quiet && !unfinished {
+                    if let Some(u) = self.utt.as_mut() {
+                        u.paused = true;
+                    }
+                    self.emit(VoiceEvent::Pause { text }).await;
+                } else if self.utt.is_some() {
+                    self.emit(VoiceEvent::Partial { text }).await;
                 }
             }
             SttResult::Final { text } => {
@@ -811,6 +875,83 @@ mod tests {
         let whole = (30 + 15 + 30 + 10) * FRAME_LEN;
         assert_eq!(text, format!("phrase {whole}"));
         assert_eq!(stt.calls().len(), 2, "one for the pause, one for the end");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_gives_the_words_before_the_end() {
+        let stt = FakeStt::with_delay(
+            |_, _| Ok("ouvre Safari".into()),
+            |_| Duration::from_millis(300),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let o = SessionOptions {
+            partial_interval_ms: 0,
+            quick_pause: true,
+            ..opts(Mode::HandsFree)
+        };
+        let (_s, mut events) = VoiceSession::with_source(rx, o, stt);
+        feed(&tx, 0.5, 30).await;
+        let quiet = tokio::time::Instant::now();
+        tokio::spawn(async move { feed(&tx, 0.0, 60).await });
+        let mut at = vec![];
+        while let Some(e) = events.recv().await {
+            match e {
+                VoiceEvent::Pause { text } | VoiceEvent::Final { text } => {
+                    assert_eq!(text, "ouvre Safari");
+                    at.push(quiet.elapsed().as_millis());
+                }
+                VoiceEvent::Partial { .. } => panic!("not a pause"),
+                _ => {}
+            }
+        }
+        // 200 ms of silence and one transcription, then the careful one.
+        assert!(at.len() == 2 && at[0] <= 520 && at[1] <= 820, "{at:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn going_on_after_a_pause_is_told_at_once() {
+        let stt = FakeStt::new(|_, _| Ok("ouvre Safari".into()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let o = SessionOptions {
+            partial_interval_ms: 0,
+            quick_pause: true,
+            ..opts(Mode::HandsFree)
+        };
+        let (_s, events) = VoiceSession::with_source(rx, o, stt);
+        let collector = tokio::spawn(collect(events));
+        feed(&tx, 0.5, 30).await;
+        feed(&tx, 0.0, 20).await;
+        feed(&tx, 0.5, 30).await;
+        feed(&tx, 0.0, 60).await;
+        drop(tx);
+        let evs = collector.await.unwrap();
+        let kinds: Vec<_> = evs
+            .iter()
+            .filter_map(|e| match e {
+                VoiceEvent::Pause { .. } => Some("pause"),
+                VoiceEvent::Resumed => Some("resumed"),
+                VoiceEvent::Final { .. } => Some("final"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["pause", "resumed", "pause", "final"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sentence_cut_short_is_no_pause() {
+        let stt = FakeStt::new(|_, _| Ok("va sur le".into()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let o = SessionOptions {
+            quick_pause: true,
+            ..opts(Mode::HandsFree)
+        };
+        let (_s, events) = VoiceSession::with_source(rx, o, stt);
+        let collector = tokio::spawn(collect(events));
+        feed(&tx, 0.5, 30).await;
+        feed(&tx, 0.0, 90).await;
+        drop(tx);
+        let evs = collector.await.unwrap();
+        assert!(!evs.iter().any(|e| matches!(e, VoiceEvent::Pause { .. })));
     }
 
     #[tokio::test(start_paused = true)]

@@ -38,9 +38,46 @@ pub fn redact(line: &str) -> String {
     mask_long_numbers(&mut chars);
     mask_codes(&mut chars);
     mask_typed_digits(&mut chars);
+    let chars = without_emails(&chars);
     let mut out = String::with_capacity(line.len());
     out.push_str(stamp);
     out.extend(chars);
+    out
+}
+
+/// "jane.doe@example.com" → "[email]": an account chooser or a sign-in
+/// page puts the user's address in the screen listing.
+fn without_emails(chars: &[char]) -> Vec<char> {
+    let local = |c: char| c.is_alphanumeric() || "._%+-".contains(c);
+    let domain = |c: char| c.is_alphanumeric() || ".-".contains(c);
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '@' {
+            let mut start = i;
+            while start > 0 && local(chars[start - 1]) {
+                start -= 1;
+            }
+            let mut end = i + 1;
+            while end < chars.len() && domain(chars[end]) {
+                end += 1;
+            }
+            // Leave out a trailing dot: the end of a sentence.
+            while end > i + 1 && chars[end - 1] == '.' {
+                end -= 1;
+            }
+            let host: String = chars[i + 1..end].iter().collect();
+            let dotted = host.split('.').filter(|p| !p.is_empty()).count() >= 2;
+            if start < i && dotted {
+                out.truncate(out.len() - (i - start));
+                out.extend("[email]".chars());
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
     out
 }
 
@@ -200,6 +237,17 @@ mod tests {
 
     fn r(s: &str) -> String {
         redact(&format!("{STAMP}{s}"))[STAMP.len()..].to_string()
+    }
+
+    #[test]
+    fn emails_are_masked() {
+        let line = "2026-12-21T21:29:49Z INFO click link \"Jane Doe jane.doe+x@mail.example.com\". Write to bob@test.org.";
+        let out = redact(line);
+        assert!(!out.contains("jane.doe"), "{out}");
+        assert!(out.contains("Jane Doe [email]\""), "{out}");
+        assert!(out.ends_with("Write to [email]."), "{out}");
+        // Not addresses.
+        assert_eq!(redact("t @x,y and a@b"), "t @x,y and a@b");
     }
 
     #[test]

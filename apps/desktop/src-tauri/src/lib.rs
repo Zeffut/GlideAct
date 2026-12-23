@@ -6,6 +6,8 @@
 //!   redirects the running one;
 //! * agent and voice events are forwarded to the overlay as Tauri events.
 
+#[cfg(feature = "bench")]
+mod bench;
 mod redact;
 mod secrets;
 
@@ -55,7 +57,15 @@ struct AppState {
     escape_taken: Mutex<bool>,
     /// Marks on screen, until when, and the id the next one gets.
     marks: Mutex<(Vec<(Instant, ShownMark)>, u64)>,
+    /// Last time the shortcut went down, to tell a press from a key held down.
+    last_press: Mutex<Option<Instant>>,
 }
+
+/// Presses closer together than this are one press held down (or hammered):
+/// they must not stop a task and then summon again.
+const PRESS_REPEAT: Duration = Duration::from_millis(500);
+/// How long a mark meant to stay until cleared stays at most.
+const LASTING_MARK: Duration = Duration::from_secs(15 * 60);
 
 /// A [`Mark`] as the marks window draws it: placed in that window.
 #[derive(Clone, Debug, Serialize)]
@@ -134,10 +144,26 @@ fn platform() -> glide_platform::Platform {
 }
 
 fn build_agent(cfg: &Config) -> anyhow::Result<Arc<Agent>> {
+    build_agent_with(cfg, PreferenceStore::beside_config())
+}
+
+fn build_agent_with(
+    cfg: &Config,
+    preferences: Option<PreferenceStore>,
+) -> anyhow::Result<Arc<Agent>> {
+    build_agent_on(cfg, preferences, |p| p)
+}
+
+/// The same, on the platform as `wrap` gives it.
+fn build_agent_on(
+    cfg: &Config,
+    preferences: Option<PreferenceStore>,
+    wrap: impl FnOnce(glide_platform::Platform) -> glide_platform::Platform,
+) -> anyhow::Result<Arc<Agent>> {
     let planner = glide_models::build_model(&cfg.planner)?;
     let judge =
         glide_jev::JevClient::from_config(&cfg.fast)?.map(|j| Arc::new(j) as Arc<dyn FastJudge>);
-    let p = platform();
+    let p = wrap(platform());
     let agent = Agent::new(
         planner,
         judge,
@@ -145,9 +171,7 @@ fn build_agent(cfg: &Config) -> anyhow::Result<Arc<Agent>> {
         p.actuator,
         Arc::new(cfg.clone()),
     );
-    Ok(Arc::new(
-        agent.with_preferences(PreferenceStore::beside_config()),
-    ))
+    Ok(Arc::new(agent.with_preferences(preferences)))
 }
 
 fn agent(state: &AppState) -> anyhow::Result<Arc<Agent>> {
@@ -161,7 +185,10 @@ fn agent(state: &AppState) -> anyhow::Result<Arc<Agent>> {
 }
 
 fn give_focus_back(state: &AppState) {
-    if let Some(pid) = *state.target_app.lock().unwrap() {
+    // The app under the overlay, which the last task may have changed since the
+    // overlay opened.
+    let under = glide_platform::front_window_pid();
+    if let Some(pid) = under.or(*state.target_app.lock().unwrap()) {
         glide_platform::activate_app(pid);
     }
 }
@@ -174,14 +201,17 @@ fn start_or_redirect(app: &AppHandle, goal: String) -> anyhow::Result<()> {
         let _ = t.commands.send(UserCommand::Redirect { text: goal });
         return Ok(());
     }
-    launch(app, goal, false)
+    launch(app, goal, None)
 }
 
 /// Pass what the user is saying to the running task. Returns `false` when no
 /// task runs.
-fn tell_task(state: &AppState, text: String, done: bool) -> bool {
+fn tell_task(state: &AppState, text: String, done: bool, pause: bool) -> bool {
     match state.task.lock().unwrap().as_ref() {
-        Some(t) => t.commands.send(UserCommand::Speech { text, done }).is_ok(),
+        Some(t) => t
+            .commands
+            .send(UserCommand::Speech { text, done, pause })
+            .is_ok(),
         None => false,
     }
 }
@@ -210,24 +240,25 @@ const LIVE_MIN_WORDS: usize = 2;
 
 /// What the user said so far, as they say it: start working on it, or tell
 /// the running task.
-fn heard_so_far(app: &AppHandle, words: String) -> anyhow::Result<()> {
+/// `pause`: they have just gone quiet, it is most likely all of it.
+fn heard_so_far(app: &AppHandle, words: String, pause: bool) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
-    if tell_task(&state, words.clone(), false) {
+    if tell_task(&state, words.clone(), false, pause) {
         return Ok(());
     }
     // "Tu peux", "à la place de ce": what they want is still to come.
-    if glide_voice::meaningful_words(&words) < LIVE_MIN_WORDS
-        || glide_voice::sounds_unfinished(&words)
-    {
+    // "Descends": said on its own, one word can be the whole request.
+    let least = if pause { 1 } else { LIVE_MIN_WORDS };
+    if glide_voice::meaningful_words(&words) < least || glide_voice::sounds_unfinished(&words) {
         return Ok(());
     }
-    tracing::info!("starting on the first words: {words:?}");
-    launch(app, words, true)
+    tracing::info!(pause, "starting on the first words: {words:?}");
+    launch(app, words, Some(pause))
 }
 
-/// Start a task. `live`: `goal` is only the first words of what the user is
-/// saying.
-fn launch(app: &AppHandle, goal: String, live: bool) -> anyhow::Result<()> {
+/// Start a task. `live`: `goal` is what the user is saying, still to be
+/// confirmed, and whether they have just gone quiet.
+fn launch(app: &AppHandle, goal: String, live: Option<bool>) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
     if let Some(key) = missing_now(&state).planner {
         anyhow::bail!("{key} is missing: add it in the settings");
@@ -241,8 +272,9 @@ fn launch(app: &AppHandle, goal: String, live: bool) -> anyhow::Result<()> {
         give_focus_back(&state);
     }
     let handle = match live {
-        true => agent.start_listening(goal),
-        false => agent.start(goal),
+        Some(false) => agent.start_listening(goal),
+        Some(true) => agent.start_at_pause(goal),
+        None => agent.start(goal),
     };
     let glide_core::agent::TaskHandle {
         mut events,
@@ -262,10 +294,17 @@ fn launch(app: &AppHandle, goal: String, live: bool) -> anyhow::Result<()> {
             if let AgentEvent::PointOut { mark } = &ev {
                 show_mark(&app, mark.clone());
             }
+            if let AgentEvent::ClearMarks = &ev {
+                clear_marks(&app);
+            }
             if let AgentEvent::Finished { hang_up: true, .. } = &ev {
                 hang_up_soon(&app);
             }
             log_event(&ev);
+            #[cfg(target_os = "macos")]
+            if let AgentEvent::Metrics { .. } = &ev {
+                refresh_hints(&app);
+            }
             let _ = app.emit("agent", &ev);
             if terminal {
                 app.state::<AppState>().task.lock().unwrap().take();
@@ -404,6 +443,57 @@ fn preload_speech(app: &AppHandle) {
     });
 }
 
+/// Services people name out loud, that a speech model writes as it hears them.
+#[cfg(target_os = "macos")]
+const SERVICES: &[&str] = &[
+    "Uber Eats",
+    "Deliveroo",
+    "YouTube",
+    "Netflix",
+    "Gmail",
+    "Google Maps",
+    "Amazon",
+    "Leboncoin",
+    "Doctolib",
+    "Instagram",
+    "TikTok",
+    "ChatGPT",
+];
+
+/// Words the user is likely to say: what is in front of them, then their apps.
+/// They stay on this Mac, with the local speech model. Names only: given the
+/// question just asked, it hears an answer to it in any noise.
+#[cfg(target_os = "macos")]
+fn hints(on_screen: &[String]) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut room = MAX_SCREEN_HINTS;
+    for w in on_screen {
+        if w.len() + 2 > room {
+            break;
+        }
+        room -= w.len() + 2;
+        words.push(w.clone());
+    }
+    words.extend(SERVICES.iter().map(|s| s.to_string()));
+    words.extend(glide_platform::app_names());
+    words
+}
+
+/// Characters of hints given to the screen, to leave some to the rest.
+#[cfg(target_os = "macos")]
+const MAX_SCREEN_HINTS: usize = 160;
+
+#[cfg(target_os = "macos")]
+fn refresh_hints(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let agent = state.agent.lock().unwrap().clone();
+    let on_screen = agent.map(|a| a.words_on_screen()).unwrap_or_default();
+    let whisper = state.whisper.lock().unwrap().clone();
+    if let Some((_, w)) = whisper {
+        w.set_hints(&hints(&on_screen));
+    }
+}
+
 fn start_voice(app: &AppHandle) -> anyhow::Result<()> {
     let state = app.state::<AppState>();
     if state.voice.lock().unwrap().is_some() {
@@ -417,7 +507,7 @@ fn start_voice(app: &AppHandle) -> anyhow::Result<()> {
     let stt = speech_to_text(&state, &cfg.voice.stt)?;
     #[cfg(target_os = "macos")]
     if let Some((_, w)) = state.whisper.lock().unwrap().as_ref() {
-        w.set_hints(&glide_platform::app_names());
+        w.set_hints(&hints(&[]));
     }
     let mode = if cfg.ui.push_to_talk {
         Mode::PushToTalk
@@ -438,34 +528,59 @@ fn start_voice(app: &AppHandle) -> anyhow::Result<()> {
         // The words of the sentence in progress that will not change any more:
         // the task starts on them while the user goes on talking.
         let mut stable = Stabilizer::new();
+        // The sentence in progress stopped the task: its end is no request.
+        let mut stopped = false;
         while let Some(ev) = events.recv().await {
             let state = app.state::<AppState>();
             let ui = match ev {
                 VoiceEvent::Level(value) => VoiceUiEvent::Level { value },
                 VoiceEvent::SpeechStarted => {
                     stable.reset();
+                    stopped = false;
                     // The user is talking: get the connections hot now…
                     if let Ok(a) = agent(&state) {
                         a.warm_up();
                     }
                     // …and a running task should not end before they finish.
-                    tell_task(&state, String::new(), false);
+                    tell_task(&state, String::new(), false, false);
                     VoiceUiEvent::SpeechStarted
                 }
                 VoiceEvent::Partial { text } => {
                     if let Some(words) = stable.push(&text) {
                         tracing::debug!("stable words: {words:?}");
-                        if let Err(e) = heard_so_far(&app, words) {
+                        if let Err(e) = heard_so_far(&app, words, false) {
                             fail(&app, e);
                         }
+                    }
+                    VoiceUiEvent::Partial { text }
+                }
+                VoiceEvent::Resumed => {
+                    tell_task(&state, String::new(), false, false);
+                    continue;
+                }
+                VoiceEvent::Pause { text } => {
+                    stable.push(&text);
+                    // "Stop" stops at once: no model needs to read it.
+                    if is_stop(&text) {
+                        if stop_task(&state) {
+                            tracing::info!("task stopped by voice");
+                            stopped = true;
+                        }
+                    } else if let Err(e) = heard_so_far(&app, text.clone(), true) {
+                        fail(&app, e);
                     }
                     VoiceUiEvent::Partial { text }
                 }
                 VoiceEvent::Final { text } => {
                     tracing::info!("heard: {text}");
                     stable.reset();
-                    if !tell_task(&state, text.clone(), true) {
-                        if let Err(e) = launch(&app, text.clone(), false) {
+                    let stops = is_stop(&text);
+                    if stops && std::mem::take(&mut stopped) {
+                        // Done already, at the pause.
+                    } else if stops && stop_task(&state) {
+                        tracing::info!("task stopped by voice");
+                    } else if !tell_task(&state, text.clone(), true, false) {
+                        if let Err(e) = launch(&app, text.clone(), None) {
                             fail(&app, e);
                         }
                     }
@@ -473,7 +588,7 @@ fn start_voice(app: &AppHandle) -> anyhow::Result<()> {
                 }
                 VoiceEvent::NoSpeech | VoiceEvent::Stopped => {
                     stable.reset();
-                    tell_task(&state, String::new(), true);
+                    tell_task(&state, String::new(), true, false);
                     VoiceUiEvent::Stopped
                 }
                 VoiceEvent::Error(message) => VoiceUiEvent::Error { message },
@@ -483,6 +598,48 @@ fn start_voice(app: &AppHandle) -> anyhow::Result<()> {
         app.state::<AppState>().voice.lock().unwrap().take();
     });
     Ok(())
+}
+
+/// Words that only say to stop ("stop", "arrête", "arrête-toi", "stop stop").
+fn is_stop(text: &str) -> bool {
+    const STOP: &[&str] = &[
+        "stop", "stoppe", "arrête", "arrete", "arrêtes", "arretes", "halte",
+    ];
+    const ALSO: &[&str] = &[
+        "toi",
+        "tout",
+        "ça",
+        "ca",
+        "stp",
+        "là",
+        "la",
+        "maintenant",
+        "oh",
+        "eh",
+        "non",
+    ];
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    words.iter().any(|w| STOP.contains(&w.as_str()))
+        && words
+            .iter()
+            .all(|w| STOP.contains(&w.as_str()) || ALSO.contains(&w.as_str()))
+}
+
+/// Take every mark off the screen.
+fn clear_marks(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.marks.lock().unwrap().0.clear();
+    if let Some(a) = state.agent.lock().unwrap().as_ref() {
+        a.marks_cleared();
+    }
+    let _ = app.emit_to(MARKS, "clear_marks", ());
+    if let Some(w) = app.get_webview_window(MARKS) {
+        let _ = w.hide();
+    }
 }
 
 fn stop_voice(state: &AppState) {
@@ -545,7 +702,13 @@ fn show_mark(app: &AppHandle, mut mark: Mark) {
     let _ = win.show();
     mark.x -= ox;
     mark.y -= oy;
-    let until = Instant::now() + Duration::from_secs_f64(mark.seconds);
+    // A mark that stays until cleared still goes after a while: nobody is
+    // left with a circle on their screen for the day.
+    let lasts = match mark.seconds {
+        s if s > 0.0 => Duration::from_secs_f64(s),
+        _ => LASTING_MARK,
+    };
+    let until = Instant::now() + lasts;
     let shown = {
         let state = app.state::<AppState>();
         let mut marks = state.marks.lock().unwrap();
@@ -601,8 +764,24 @@ fn sync_escape(app: &AppHandle) {
     });
 }
 
+/// Stop the running task, if any. Returns whether there was one.
+fn stop_task(state: &AppState) -> bool {
+    match state.task.lock().unwrap().as_ref() {
+        Some(t) => {
+            t.cancel.cancel();
+            let _ = t.commands.send(UserCommand::Stop);
+            true
+        }
+        None => false,
+    }
+}
+
 fn close_overlay(app: &AppHandle) {
     let state = app.state::<AppState>();
+    // Out of sight, the agent must not go on acting.
+    if stop_task(&state) {
+        tracing::info!("task stopped: the overlay was closed");
+    }
     stop_voice(&state);
     // The conversation is over: what the user dictated is forgotten.
     if let Some(a) = state.agent.lock().unwrap().as_ref() {
@@ -663,7 +842,14 @@ fn summon(app: &AppHandle) {
     };
     let visible = win.is_visible().unwrap_or(false);
     let busy = state.task.lock().unwrap().is_some();
-    if visible && !busy && !push_to_talk {
+    if visible && busy && !push_to_talk {
+        // The shortcut is the quickest way to stop the agent.
+        if stop_task(&state) {
+            tracing::info!("task stopped with the shortcut");
+        }
+        return;
+    }
+    if visible && !push_to_talk {
         // Second press hides the overlay.
         close_overlay(app);
         return;
@@ -712,6 +898,11 @@ fn released(app: &AppHandle) {
 }
 
 // ── Commands ────────────────────────────────────────────────────────────────
+
+#[tauri::command]
+fn clear_screen_marks(app: AppHandle) {
+    clear_marks(&app);
+}
 
 #[tauri::command]
 async fn start_task(app: AppHandle, goal: String) -> CmdResult {
@@ -792,8 +983,15 @@ fn request_permissions() {
 }
 
 #[tauri::command]
-fn set_secret(name: String, value: String) -> CmdResult {
-    secrets::set(&name, &value).map_err(err)
+fn set_secret(state: State<'_, AppState>, name: String, value: String) -> CmdResult {
+    secrets::set(&name, &value).map_err(err)?;
+    // The providers read their keys when the agent is built: build it again,
+    // between tasks, so that the new key counts from the next one.
+    if state.task.lock().unwrap().is_none() {
+        state.agent.lock().unwrap().take();
+    }
+    tracing::info!("key {name} saved in the Keychain");
+    Ok(())
 }
 
 #[tauri::command]
@@ -846,7 +1044,9 @@ fn marks(state: State<'_, AppState>) -> Vec<ShownMark> {
         .filter(|(t, _)| *t > now)
         .map(|(t, m)| {
             let mut m = m.clone();
-            m.mark.seconds = (*t - now).as_secs_f64();
+            if m.mark.seconds > 0.0 {
+                m.mark.seconds = (*t - now).as_secs_f64();
+            }
             m
         })
         .collect()
@@ -879,6 +1079,19 @@ fn open_settings(app: AppHandle) -> CmdResult {
 }
 
 pub fn run() {
+    #[cfg(feature = "bench")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let [_, mode, log] = args.as_slice() {
+            if mode == "--bench" {
+                if let Err(e) = bench::run(log) {
+                    eprintln!("bench: {e:#}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+        }
+    }
     init_logging();
     let cfg = Config::load_or_default().unwrap_or_else(|e| {
         tracing::error!("config: {e}; using defaults");
@@ -917,6 +1130,7 @@ pub fn run() {
             focus_overlay,
             open_settings,
             marks,
+            clear_screen_marks,
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -932,8 +1146,19 @@ pub fn run() {
                             }
                         }
                         ShortcutState::Pressed => {
-                            tracing::debug!("shortcut pressed");
-                            summon(app)
+                            let state = app.state::<AppState>();
+                            let now = Instant::now();
+                            let repeat = state
+                                .last_press
+                                .lock()
+                                .unwrap()
+                                .replace(now)
+                                .is_some_and(|t| now - t < PRESS_REPEAT);
+                            let push_to_talk = state.cfg.lock().unwrap().ui.push_to_talk;
+                            tracing::debug!(repeat, "shortcut pressed");
+                            if !repeat || push_to_talk {
+                                summon(app)
+                            }
                         }
                         ShortcutState::Released => released(app),
                     })
@@ -978,6 +1203,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_stop_stops() {
+        for t in [
+            "Stop.",
+            "stop stop",
+            "Arrête !",
+            "Arrête-toi.",
+            "Arrête tout",
+            "non stop",
+            "STOP",
+        ] {
+            assert!(is_stop(t), "{t}");
+        }
+        for t in [
+            "Arrête de cliquer",
+            "stop le son",
+            "Attends",
+            "",
+            "ça marche",
+        ] {
+            assert!(!is_stop(t), "{t}");
+        }
+    }
 
     #[test]
     fn tells_which_keys_are_missing() {

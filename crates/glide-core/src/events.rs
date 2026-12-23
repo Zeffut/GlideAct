@@ -48,6 +48,10 @@ pub enum MarkShape {
     Marker,
     /// A frame around an area.
     Box,
+    /// A line drawn under it, as with a pen.
+    Underline,
+    /// A short handwritten note next to it: the label is the text.
+    Note,
 }
 
 /// Something drawn over the user's screen to show them where a thing is.
@@ -62,6 +66,7 @@ pub struct Mark {
     pub height: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// How long it stays; `0` until the user or the agent clears the marks.
     pub seconds: f64,
 }
 
@@ -91,6 +96,9 @@ pub enum AgentEvent {
         request_id: u64,
         description: String,
         reason: String,
+        /// An order or a payment: only a deliberate yes will do.
+        #[serde(default)]
+        purchase: bool,
     },
     Paused {
         reason: String,
@@ -99,11 +107,13 @@ pub enum AgentEvent {
     Question {
         question: String,
     },
-    /// The user corrected this often enough: it is now followed on its own.
     /// Draw on the screen for the user (`point_out`).
     PointOut {
         mark: Mark,
     },
+    /// Take every mark off the screen (`clear_marks`).
+    ClearMarks,
+    /// The user corrected this often enough: it is now followed on its own.
     PreferenceLearned {
         rule: String,
     },
@@ -138,10 +148,13 @@ pub enum UserCommand {
     },
     /// What the user is saying, while they say it. `done: false`: the words
     /// so far (possibly none yet), more will come; `done: true`: the complete
-    /// utterance (empty when nothing usable was heard).
+    /// utterance (empty when nothing usable was heard). `pause`: they have just
+    /// gone quiet, so that `text` is most likely all of it.
     Speech {
         text: String,
         done: bool,
+        #[serde(default)]
+        pause: bool,
     },
     /// Answer to an [`AgentEvent::Question`].
     Answer {

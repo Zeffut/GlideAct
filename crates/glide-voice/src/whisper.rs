@@ -366,7 +366,7 @@ mod tests {
     /// Word error rate on recordings `NAME.noisy.wav` (any rate) with the
     /// expected words in `NAME.txt`:
     /// `GLIDE_TEST_ACC=dir GLIDE_TEST_MODEL=file [GLIDE_TEST_LINEAR=1]
-    /// [GLIDE_TEST_WINDOW=768…1500] cargo test --release … live_accuracy -- --ignored --nocapture`
+    /// [GLIDE_TEST_WINDOW=768…1500] [GLIDE_TEST_QUICK=1] cargo test --release … live_accuracy -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "needs a speech model and recordings"]
     async fn live_accuracy() {
@@ -432,7 +432,10 @@ mod tests {
             };
             let wav = crate::wav::encode_wav(&samples, SAMPLE_RATE);
             let t = Instant::now();
-            let text = stt.transcribe(wav, None).await.unwrap();
+            let text = match env("GLIDE_TEST_QUICK") {
+                Some(_) => stt.transcribe_partial(wav, None).await.unwrap(),
+                None => stt.transcribe(wav, None).await.unwrap(),
+            };
             ms += t.elapsed().as_millis();
             let name = f
                 .file_name()
@@ -483,7 +486,10 @@ mod tests {
         let stt = Arc::new(LocalWhisper::new(&path, "fr").unwrap());
         stt.set_hints(&["Zen", "TextEdit", "Google Chrome", "Xcode"].map(String::from));
         stt.warm_up().await;
-        let mut opts = SessionOptions::from_config(&Default::default(), Mode::HandsFree);
+        let mut cfg = glide_core::config::VoiceConfig::default();
+        cfg.stt.engine = glide_core::config::SttEngine::Local;
+        let mut opts = SessionOptions::from_config(&cfg, Mode::HandsFree);
+        opts.quick_pause = std::env::var("GLIDE_TEST_NO_PAUSE").is_err();
         if let Ok(ms) = std::env::var("GLIDE_TEST_PARTIAL_MS") {
             opts.partial_interval_ms = ms.parse().unwrap();
         }
@@ -512,6 +518,7 @@ mod tests {
                 spoken
             });
             let mut partials = 0;
+            let mut pauses = vec![];
             // When the agent would get words to start on, and which.
             let mut stable = crate::Stabilizer::new();
             let mut first: Option<(u128, String)> = None;
@@ -525,12 +532,20 @@ mod tests {
                             }
                         }
                     }
+                    VoiceEvent::Pause { text } => pauses.push((Instant::now(), text)),
                     VoiceEvent::Final { text } => break (text, Instant::now()),
                     VoiceEvent::Stopped => panic!("no transcript"),
                     _ => {}
                 }
             };
-            let wait = heard - feeder.await.unwrap();
+            let spoken = feeder.await.unwrap();
+            for (at, words) in &pauses {
+                match at.checked_duration_since(spoken) {
+                    Some(d) => println!("  at the pause, {} ms after: {words}", d.as_millis()),
+                    None => println!("  at a pause while speaking: {words}"),
+                }
+            }
+            let wait = heard - spoken;
             let spoke_ms = (heard - started).as_millis() - wait.as_millis();
             println!(
                 "{} ms after the last word | {partials} partials | {text}",
@@ -538,6 +553,33 @@ mod tests {
             );
             if let Some((ms, words)) = first {
                 println!("  first words to act on at {ms} ms of {spoke_ms} ms of speech: {words}");
+            }
+        }
+    }
+
+    /// What the hints change, on 16 kHz mono WAV files:
+    /// `say -v Thomas -o a.wav --data-format=LEI16@16000 "un tacos L"` then
+    /// `GLIDE_TEST_WAVS=a.wav,b.wav GLIDE_TEST_HINTS='Tenders;Cordon bleu' GLIDE_TEST_MODEL=… cargo test -p glide-voice -- --ignored --nocapture live_hints`
+    #[tokio::test]
+    #[ignore = "needs the speech model"]
+    async fn live_hints() {
+        let var = |v: &str| std::env::var(v).unwrap_or_else(|_| panic!("{v} is not set"));
+        let whisper = LocalWhisper::new(var("GLIDE_TEST_MODEL").as_ref(), "fr").unwrap();
+        let hints: Vec<String> = var("GLIDE_TEST_HINTS")
+            .split(';')
+            .map(String::from)
+            .collect();
+        for path in var("GLIDE_TEST_WAVS").split(',') {
+            let wav = std::fs::read(path).unwrap();
+            println!("{path}");
+            for (label, words) in [("without", &[][..]), ("with", &hints[..])] {
+                whisper.set_hints(words);
+                let start = Instant::now();
+                let text = whisper.run(wav.clone(), None, false).await;
+                println!(
+                    "  {label:<8}{:>5} ms  {text:?}",
+                    start.elapsed().as_millis()
+                );
             }
         }
     }

@@ -1,0 +1,18 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><title>Banc repas</title><script src="commun.js"></script>
+<style>body{font:16px sans-serif;margin:0 40px 300px}.carte{display:grid;grid-template-columns:1fr 1fr;gap:16px}.plat{border:1px solid #ccc;padding:20px;height:150px;cursor:pointer}
+dialog{width:560px;height:560px;padding:0;border:1px solid #888}.corps{height:470px;overflow:auto;padding:0 20px}.opt{display:flex;justify-content:space-between;padding:12px 0;border-bottom:1px solid #eee}footer{padding:14px 20px}.manque{color:#b00}button{font-size:16px}</style>
+<h1>Le Rouleau</h1><p id="panier" role="status">Panier vide</p><div class="carte" id="carte"></div>
+<dialog id="d"><div class="corps"><h2 id="t"></h2><button onclick="d.close()">Fermer</button><div id="g"></div></div><footer><button id="aj">Ajouter au panier</button> <span id="e" class="manque" role="alert"></span></footer></dialog>
+<script>
+const plats=["Salade du chef","Frites maison","Naan fromage","Rouleau M à composer","Rouleau L à composer","Rouleau XL à composer","Tiramisu","Soda","Eau","Rouleau du mois fromage M"];
+const groupes=[["Viandes",2,["Bœuf haché","Tenders","Cordon bleu","Merguez"]],["Sauces",1,["Algérienne","Blanche","Burger","Samouraï"]],["Accompagnement",1,["Avec frites","Sans frites"]]];
+let choix={},plat="";
+for(const p of [...plats.slice(6),...plats.slice(0,6)]){const b=document.createElement("div");b.className="plat";b.setAttribute("role","button");b.tabIndex=0;b.textContent=p;b.onclick=()=>ouvre(p);carte.append(b)}
+function ouvre(p){plat=p;choix={};t.textContent=p;e.textContent="";g.innerHTML="";
+ for(const [n,max,o] of groupes){const h=document.createElement("h3");h.textContent=`${n} (obligatoire, ${max} choix)`;g.append(h);choix[n]=[];
+  for(const x of o){const r=document.createElement("div");r.className="opt";const s=document.createElement("span");s.textContent=x;const b=document.createElement("button");b.textContent="+";b.setAttribute("aria-label","Ajouter "+x);
+   b.onclick=()=>{const l=choix[n];const i=l.indexOf(x);if(i>=0){l.splice(i,1);b.textContent="+";b.setAttribute("aria-label","Ajouter "+x)}else if(l.length<max){l.push(x);b.textContent="1 ✓";b.setAttribute("aria-label",x+" choisi, retirer")}};r.append(s,b);g.append(r)}}
+ setTimeout(()=>d.showModal(),350)}
+aj.onclick=()=>{const m=groupes.filter(([n,max])=>choix[n].length<max).map(([n])=>n);if(m.length){e.textContent="Il manque : "+m.join(", ");return}
+ note("panier",{plat,...choix});panier.textContent="Panier : 1 article, "+plat;d.close()}
+</script></html>

@@ -14,11 +14,9 @@ The idea is the same as OpenAI's Skydive, with three differences:
 | Speed | One realtime model for everything | **Two systems**: [Jev](https://typesafe.ai) (70–500 ms) for snap decisions, a planner only when needed |
 | Access | Paid plans, inside the ChatGPT desktop app (macOS, Windows), weekly hours | Open source, **scriptable CLI** (`glide run "…"`), configurable |
 
-> Status: **v0.1 scaffold**. The core, the providers, Jev, voice and the CLI are
-> implemented and tested (137 tests). On a real Mac (macOS 27), it reads the screen, runs menu
-> commands and drives the mouse and keyboard in TextEdit, Finder, Terminal, System Settings and
-> Safari, and completes a short task end to end with a scripted model. **Voice and a task with a
-> real model have not been tried yet**. See the [roadmap](#roadmap).
+> Status: **v0.1, in daily testing on one Mac** (macOS 27). Voice, a real model (Claude Haiku
+> 5.5) and whole tasks on web pages and in Mac apps work; mistakes still happen, so keep an eye
+> on what it does. 243 automatic tests. See the [roadmap](#roadmap).
 
 ## How it's fast
 
@@ -52,6 +50,16 @@ not finish before you do. Nothing that sends, deletes or types dictated text hap
 the end of the sentence, and the last words win ("Safari… non, Chrome"). In a test with a
 4.3 s sentence spoken to the microphone, Calculator was opened 2.7 s before its end.
 
+- **Reflex**: a known app or site named in a request ("ouvre Uber Eats pour me commander…")
+  is opened as soon as its name is heard, before any model has read the sentence.
+- **Pauses**: when you go quiet, a quick transcript is acted on at once; anything that types,
+  sends or validates waits for the careful one.
+- **One turn per form**: all the choices of a dialog (options, boxes, quantities) are made in
+  the same turn, those further down the page included.
+
+On recorded screens with Claude Haiku 5.5, the median time from the last word to the first
+action is 0.8 s (simulated speech, 30 runs of 6 requests; a real page adds its own delays).
+
 **Showing, not only doing**: `point_out` draws over the screen, in a window that lets every
 click through: a circle around something, an arrow to it, a marker or a box, with a label.
 For "where is…?" or when you cannot find something.
@@ -66,7 +74,8 @@ Other optimizations:
   remembered for 30 minutes.
 - **Small history**: only the latest screen is sent; of older ones, only where they were and
   what changed is kept.
-- **Prompt caching** (Anthropic) on the system prompt and tools.
+- **Prompt caching** (Anthropic) on the system prompt, tools and history, warmed up when the
+  overlay opens.
 - **Native input**: CGEvents with no artificial delay in `fast` mode, Unicode typing
   that works regardless of keyboard layout.
 - Rust everywhere, LTO release build, a ~60 KB (gzip 23 KB) UI.
@@ -96,6 +105,10 @@ Other optimizations:
 - **Confirmation** before any irreversible action: zero-latency rules (multilingual
   "Send/Envoyer/Delete/Supprimer/Pay…" buttons, `cmd+⌫`), then Jev for everything else.
   Return in a chat or comment field counts as sending.
+- **Orders and payments** always ask, with the site and the total, whatever the settings or the
+  model say. The same order button is never pressed twice.
+- **Secrets you dictate** (card numbers, codes, passwords) are replaced by tags before the model,
+  the history or the log see them, and typed only where you agreed to.
 - **Takeover**: touching the mouse or keyboard pauses the agent, even while it types. It
   resumes 1.5 s after you stop, drops what it had planned and looks at the screen again.
 - **Stop**: `Esc` twice, the ■ button, or Ctrl-C in the CLI. Nothing is typed afterwards.
@@ -177,6 +190,7 @@ crates/
   glide-voice     microphone (cpal), VAD, Whisper-compatible STT with partials
   glide-cli       `glide` command
 apps/desktop      Tauri 2 app: Svelte 5 overlay, global shortcut, settings, tray
+scripts/          signed desktop build, `banc/`: real tasks on this Mac, checked and timed
 fixtures/         recorded screens for tests and --dry-run
 docs/             architecture
 ```
@@ -185,10 +199,10 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Roadmap
 
-- [ ] First run on a Mac: AX tree, screenshots, menus, clicks, typing, shortcuts, a web page and the overlay done; Electron apps, voice and a real model remain (see the checklist in ARCHITECTURE)
+- [x] First runs on a Mac with voice and a real model (see the checklist in ARCHITECTURE)
 - [ ] ScreenCaptureKit instead of `CGDisplayCreateImage` (deprecated on macOS 15)
 - [ ] Voice replies (TTS) for answers and confirmations
-- [ ] Local STT (whisper.cpp) as a feature
+- [x] Local STT (whisper.cpp)
 - [x] Start the planner while Jev decides
 - [x] Start the planner from partial transcripts
 - [ ] Scripted suite for whole-Mac navigation (menus, Finder, Spaces, System Settings), with timings

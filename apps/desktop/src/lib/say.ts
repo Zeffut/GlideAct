@@ -5,6 +5,17 @@ const KEYS: Record<string, string> = {
 };
 
 /**
+ * The first words of an element's name: links and cards on web pages carry
+ * their whole text ("Le nº 1 le plus aimé Ajout rapide Otacos L à composer…").
+ */
+export function short(name: string, words = 4, chars = 28): string {
+  const clean = name.replace(/\s+/g, " ").trim();
+  let out = clean.split(" ").slice(0, words).join(" ");
+  if (out.length > chars) out = out.slice(0, chars).replace(/\s+\S*$/, "") || out.slice(0, chars);
+  return out.length < clean.length ? `${out}…` : out;
+}
+
+/**
  * A few words for what the agent is doing, from `Action::describe`.
  * `null` when it is not worth showing (a wait).
  */
@@ -26,7 +37,7 @@ export function say(description: string): string | null {
     case "menu":
       return rest.split(" > ").pop() || "Menu";
     case "focus":
-      return `Switching to ${rest.replace(/^window /, "").replace(/^"|"$/g, "")}`;
+      return `Switching to ${short(rest.replace(/^window /, "").replace(/^"|"$/g, ""))}`;
     case "open": {
       if (rest.startsWith("app ")) return `Opening ${rest.slice(4)}`;
       try {
@@ -41,7 +52,7 @@ export function say(description: string): string | null {
     case "right-click":
     case "middle-click": {
       const name = rest.match(/"([^"]+)"/)?.[1];
-      return name ? `Clicking ${name}` : "Clicking";
+      return name ? `Clicking ${short(name)}` : "Clicking";
     }
     default:
       return description || null;

@@ -22,6 +22,7 @@ pub mod model;
 pub mod observation;
 pub mod platform;
 pub mod preferences;
+pub mod purchase;
 pub mod safety;
 pub mod tools;
 pub mod vault;

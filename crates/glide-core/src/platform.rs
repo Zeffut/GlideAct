@@ -1,7 +1,7 @@
 //! Operating-system integration traits, implemented by `glide-platform`.
 
 use crate::action::Action;
-use crate::observation::{Observation, ObserveOptions};
+use crate::observation::{ElementId, Observation, ObserveOptions, Rect};
 use crate::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,11 @@ pub trait Perception: Send + Sync {
     /// date and time.
     fn surroundings(&self) -> Option<String> {
         None
+    }
+
+    /// Names of the apps that can be opened.
+    fn apps(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Name of the app that opens web links, if known.
@@ -41,6 +46,13 @@ pub enum ActionSpeed {
 pub trait Actuator: Send + Sync {
     /// Execute one UI action. `obs` is the observation the action's element ids refer to.
     async fn perform(&self, action: &Action, obs: &Observation, speed: ActionSpeed) -> Result<()>;
+
+    /// Where the element is right now, once brought into sight if the page has
+    /// to be scrolled for it. `None`: it cannot be told, go by `obs`. An error:
+    /// it cannot be reached, and acting there would hit something else.
+    async fn locate(&self, _element: ElementId, _obs: &Observation) -> Result<Option<Rect>> {
+        Ok(None)
+    }
 
     /// True if the human touched the mouse or keyboard since the last call.
     /// The agent pauses when this happens (the user always has priority).

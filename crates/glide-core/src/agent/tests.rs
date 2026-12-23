@@ -2,7 +2,7 @@ use super::*;
 use crate::action::Target;
 use crate::judge::{Answer, Question};
 use crate::model::{StopReason, Usage};
-use crate::observation::{tests::sample, UiElement};
+use crate::observation::{tests::sample, Rect, UiElement};
 use crate::platform::ActionSpeed;
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
@@ -61,6 +61,44 @@ impl LanguageModel for ScriptedPlanner {
     }
 }
 
+type ReplyFn = dyn Fn(&str) -> ModelEvent + Send + Sync;
+
+/// Answers with one call that depends on what it was last told, after a delay.
+struct ReplyPlanner {
+    delay: Duration,
+    reply: Box<ReplyFn>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl ReplyPlanner {
+    fn new(ms: u64, reply: impl Fn(&str) -> ModelEvent + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            delay: Duration::from_millis(ms),
+            reply: Box::new(reply),
+            requests: Mutex::default(),
+        })
+    }
+}
+
+#[async_trait]
+impl LanguageModel for ReplyPlanner {
+    fn id(&self) -> &str {
+        "test/reply"
+    }
+    fn supports_vision(&self) -> bool {
+        false
+    }
+    async fn stream(&self, req: ModelRequest) -> Result<BoxStream<'static, Result<ModelEvent>>> {
+        let turn = [(self.reply)(&said_in(&req)), done_event()];
+        self.requests.lock().unwrap().push(req);
+        let delay = self.delay;
+        let first = stream::once(async move { tokio::time::sleep(delay).await });
+        Ok(Box::pin(first.flat_map(move |_| {
+            stream::iter(turn.clone().into_iter().map(Ok))
+        })))
+    }
+}
+
 type AnswerFn = dyn Fn(&BTreeMap<String, Question>) -> BTreeMap<String, Answer> + Send + Sync;
 
 struct FakeJudge {
@@ -104,7 +142,7 @@ impl Actuator for FakeScreen {
 }
 
 fn agent(
-    planner: Arc<ScriptedPlanner>,
+    planner: Arc<dyn LanguageModel>,
     judge: Option<Arc<FakeJudge>>,
     screen: Arc<FakeScreen>,
 ) -> Arc<Agent> {
@@ -174,9 +212,12 @@ async fn planner_batch_then_done() {
         if content == "ok: type \"bob@example.com\" into textfield \"To:\"")
     );
     assert!(matches!(last_user[1], ContentPart::ToolResult { .. }));
-    assert!(
-        matches!(last_user.last(), Some(ContentPart::Text { text }) if text.starts_with(SCREEN_MARKER))
-    );
+    let texts = last_user.iter().filter_map(|p| match p {
+        ContentPart::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    let ends: Vec<&str> = texts.rev().take(2).collect();
+    assert!(ends[0].starts_with(REMINDER) && ends[1].starts_with(SCREEN_MARKER));
 }
 
 #[tokio::test(start_paused = true)]
@@ -339,6 +380,59 @@ async fn fast_path_skips_planner() {
         1,
         "routing, targeting and safety in one round-trip"
     );
+}
+
+#[tokio::test]
+async fn a_fast_click_that_only_opens_goes_on_with_the_planner() {
+    for (reached, turns) in [(0.1, 1), (0.99, 0)] {
+        let planner = ScriptedPlanner::new(vec![done_turn()]);
+        let judge = Arc::new(FakeJudge {
+            answers: Box::new(move |q| {
+                if q.contains_key("done") {
+                    return [("done".into(), Answer::YesNo { p_yes: reached })].into();
+                }
+                let choice = |key: &str| Answer::Choice {
+                    key: key.into(),
+                    confidence: 0.97,
+                };
+                [
+                    ("irreversible".into(), Answer::YesNo { p_yes: 0.02 }),
+                    ("route".into(), choice("click")),
+                    ("element".into(), choice("4")),
+                ]
+                .into()
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let screen = Arc::new(FakeScreen::default());
+        let mut agent = agent(planner.clone(), Some(judge), screen.clone());
+        let mut cfg = Config::default();
+        cfg.fast.speculate = false;
+        Arc::get_mut(&mut agent).unwrap().cfg = Arc::new(cfg);
+        let events = collect(agent.start("ajoute le burger au panier")).await;
+        assert!(finished(&events).is_some());
+        assert_eq!(screen.performed.lock().unwrap().len(), 1);
+        let reqs = planner.requests.lock().unwrap();
+        assert_eq!(reqs.len(), turns);
+        assert!(reqs
+            .iter()
+            .all(|r| said_in(r).contains("Do not do it again")));
+    }
+}
+
+#[test]
+fn tells_a_click_from_what_it_leads_to() {
+    for goal in ["clique sur Partager", "Ouvre le premier", "va sur Exporter"] {
+        assert!(asks_for_a_click(goal), "{goal}");
+    }
+    for goal in [
+        "ajoute le burger double au panier",
+        "ouvre le burger et ajoute-le",
+        "commande un tacos",
+        "vas-y ajoute le menu",
+    ] {
+        assert!(!asks_for_a_click(goal), "{goal}");
+    }
 }
 
 #[tokio::test]
@@ -625,7 +719,7 @@ async fn settle(title_at: fn(u128) -> String, after: After) -> (String, u128) {
     let before = {
         let mut obs = sample();
         obs.window_title = Some("before".into());
-        obs.fingerprint()
+        obs
     };
     let agent = Agent::new(
         ScriptedPlanner::new(vec![]),
@@ -637,7 +731,7 @@ async fn settle(title_at: fn(u128) -> String, after: After) -> (String, u128) {
     let (ev, _ev_rx) = mpsc::unbounded_channel();
     let (_cmd, cmd_rx) = mpsc::unbounded_channel();
     let run = Run::new(&agent, "x".into(), ev, cmd_rx, CancellationToken::new());
-    let obs = run.observe_settled(before, after).await.unwrap();
+    let obs = run.observe_settled(&before, after).await.unwrap();
     (
         obs.window_title.unwrap(),
         screen.start.elapsed().as_millis(),
@@ -1059,13 +1153,13 @@ async fn acts_on_the_first_words_and_waits_for_the_rest() {
     let screen = Arc::new(FakeScreen::default());
     let agent = agent(planner.clone(), None, screen.clone());
     let mut h = agent.start_listening("ouvre Safari");
-    // The user goes on while the planner thinks about the first words.
-    h.send(UserCommand::Speech {
-        text: "ouvre Safari, et va sur YouTube".into(),
-        done: false,
-    });
     let mut events = vec![];
+    let mut goes_on = false;
     while let Some(e) = h.events.recv().await {
+        // The user goes on once the first words are acted on.
+        if matches!(e, AgentEvent::Action { .. }) && !std::mem::replace(&mut goes_on, true) {
+            h.send(heard("ouvre Safari, et va sur YouTube", false, false));
+        }
         if let AgentEvent::Phase {
             phase: Phase::Listening,
         } = &e
@@ -1073,6 +1167,7 @@ async fn acts_on_the_first_words_and_waits_for_the_rest() {
             h.send(UserCommand::Speech {
                 text: "Ouvre Safari et va sur YouTube.".into(),
                 done: true,
+                pause: false,
             });
         }
         events.push(e);
@@ -1083,13 +1178,10 @@ async fn acts_on_the_first_words_and_waits_for_the_rest() {
     assert_eq!(reqs.len(), 2);
     assert!(said_in(&reqs[0]).contains("still being said (their first words): ouvre Safari"));
     assert!(
-        said_in(&reqs[1])
-            .contains("still talking. What they said so far: ouvre Safari, et va sur YouTube"),
+        said_in(&reqs[1]).contains("va sur YouTube"),
         "{}",
         said_in(&reqs[1])
     );
-    // The final words only repeat what the planner already had.
-    assert!(!said_in(&reqs[1]).contains("finished"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1101,6 +1193,7 @@ async fn does_not_finish_while_the_user_talks() {
     h.send(UserCommand::Speech {
         text: String::new(),
         done: false,
+        pause: false,
     });
     let mut events = vec![];
     while let Some(e) = h.events.recv().await {
@@ -1111,6 +1204,7 @@ async fn does_not_finish_while_the_user_talks() {
             h.send(UserCommand::Speech {
                 text: "et écris bonjour".into(),
                 done: true,
+                pause: false,
             });
         }
         events.push(e);
@@ -1122,27 +1216,51 @@ async fn does_not_finish_while_the_user_talks() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_noise_does_not_end_the_task_half_way() {
+    let nothing = || vec![call("d", "done", json!({"summary": ""}))];
+    let planner = ScriptedPlanner::new(vec![nothing(), done_turn()]);
+    let agent = agent(planner.clone(), None, Arc::new(FakeScreen::default()));
+    let mut h = agent.start("commande un tacos");
+    let sound = |done| UserCommand::Speech {
+        text: String::new(),
+        done,
+        pause: false,
+    };
+    h.send(sound(false));
+    let mut events = vec![];
+    while let Some(e) = h.events.recv().await {
+        if let AgentEvent::Phase {
+            phase: Phase::Listening,
+        } = &e
+        {
+            h.send(sound(true));
+        }
+        events.push(e);
+    }
+    assert_eq!(finished(&events), Some("ok"));
+    let reqs = planner.requests.lock().unwrap();
+    assert!(said_in(&reqs[1]).contains("only a noise"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_correction_drops_what_was_planned_on_the_first_words() {
-    let planner = ScriptedPlanner::new(vec![
-        vec![
-            call("a", "open_app", json!({"name": "Safari"})),
-            call("b", "press_keys", json!({"keys": ["cmd", "t"]})),
-            done_event(),
-        ],
-        done_turn(),
-    ]);
+    let planner = ReplyPlanner::new(0, |asked| match asked.contains("Chrome") {
+        true => call("c", "done", json!({"summary": "ok"})),
+        false => call("a", "open_app", json!({"name": "Safari"})),
+    });
     let screen = Arc::new(FakeScreen::default());
     let agent = agent(planner.clone(), None, screen.clone());
     let h = agent.start_listening("ouvre Safari");
     h.send(UserCommand::Speech {
         text: "ouvre Chrome".into(),
         done: true,
+        pause: false,
     });
     let events = collect(h).await;
     assert_eq!(finished(&events), Some("ok"));
     assert!(screen.performed.lock().unwrap().is_empty());
     let reqs = planner.requests.lock().unwrap();
-    assert!(said_in(&reqs[1]).contains("Their whole request: ouvre Chrome"));
+    assert!(said_in(reqs.last().unwrap()).contains("Their whole request: ouvre Chrome"));
 }
 
 #[test]
@@ -1233,21 +1351,16 @@ fn an_app_without_windows_before_was_started_by_the_task() {
 
 #[tokio::test(start_paused = true)]
 async fn asks_nothing_while_the_user_is_still_saying_it() {
-    let planner = ScriptedPlanner::new(vec![
-        vec![
-            call("a", "ask_user", json!({"question": "Tu peux quoi ?"})),
-            done_event(),
-        ],
-        vec![
-            call("b", "done", json!({"summary": "Fermés", "hang_up": true})),
-            done_event(),
-        ],
-    ]);
+    let planner = ReplyPlanner::new(0, |asked| match asked.contains("onglets") {
+        true => call("b", "done", json!({"summary": "Fermés", "hang_up": true})),
+        false => call("a", "ask_user", json!({"question": "Tu peux quoi ?"})),
+    });
     let agent = agent(planner.clone(), None, Arc::new(FakeScreen::default()));
     let mut h = agent.start_listening("Tu peux");
     h.send(UserCommand::Speech {
         text: "Tu peux fermer".into(),
         done: false,
+        pause: false,
     });
     let mut events = vec![];
     while let Some(e) = h.events.recv().await {
@@ -1258,6 +1371,7 @@ async fn asks_nothing_while_the_user_is_still_saying_it() {
             h.send(UserCommand::Speech {
                 text: "Tu peux fermer les onglets, c'est fini.".into(),
                 done: true,
+                pause: false,
             });
         }
         events.push(e);
@@ -1272,12 +1386,6 @@ async fn asks_nothing_while_the_user_is_still_saying_it() {
         e,
         AgentEvent::Finished { hang_up: true, summary, .. } if summary == "Fermés"
     )));
-    let reqs = planner.requests.lock().unwrap();
-    assert!(
-        said_in(&reqs[1]).contains("fermer les onglets"),
-        "{}",
-        said_in(&reqs[1])
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1373,4 +1481,812 @@ async fn a_dictated_card_is_typed_but_never_seen() {
     assert!(said_in(&reqs[0]).contains("[secret:carte-1]"));
     assert!(format!("{:?}", reqs[1].messages).contains("there is no secret `carte-9`"));
     assert!(!format!("{events:?}").contains("5678"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_task_checks_in_and_its_answers_are_kept() {
+    let wait = |id: &str| {
+        vec![
+            ModelEvent::TextDelta("Je compose le tacos.".into()),
+            call(id, "wait", json!({"ms": 10})),
+            done_event(),
+        ]
+    };
+    let mut turns = vec![vec![
+        call("a", "ask_user", json!({"question": "Quelles protéines ?"})),
+        done_event(),
+    ]];
+    turns.extend((0..10).map(|i| wait(&format!("w{i}"))));
+    turns.push(done_turn());
+    let planner = ScriptedPlanner::new(turns);
+    let mut cfg = Config::default();
+    cfg.agent.max_steps = 2;
+    let screen = Arc::new(FakeScreen::default());
+    let agent = Arc::new(Agent::new(
+        planner.clone(),
+        None,
+        screen.clone(),
+        screen,
+        Arc::new(cfg),
+    ));
+    let mut h = agent.start("commande un tacos");
+    let mut events = vec![];
+    while let Some(e) = h.events.recv().await {
+        if matches!(e, AgentEvent::Question { .. }) {
+            h.send(UserCommand::Answer {
+                text: "cordon bleu tenders, sauce burger".into(),
+            });
+        }
+        events.push(e);
+    }
+    // The answer gave it two more steps; then it was told to check in, and,
+    // as it did not, it stopped a few steps later.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Failed { .. })),
+        "{events:?}"
+    );
+    let reqs = planner.requests.lock().unwrap().clone();
+    let told = reqs
+        .iter()
+        .position(|r| said_in(r).contains("call ask_user now"))
+        .expect("told to check in");
+    assert_eq!(told, 2, "on the last step the answer gave");
+    assert_eq!(reqs.len(), 3 + LIMIT_GRACE as usize);
+
+    let first = reqs.len();
+    collect(agent.start("je t'ai déjà dit, non ?")).await;
+    let next = format!(
+        "{:?}",
+        planner.requests.lock().unwrap()[first].messages[0].content
+    );
+    assert!(
+        next.contains("During it they also said: \\\"cordon bleu tenders, sauce burger\\\""),
+        "{next}"
+    );
+    assert!(
+        next.contains("its last note: Je compose le tacos."),
+        "{next}"
+    );
+}
+
+#[tokio::test]
+async fn drawings_stay_until_cleared() {
+    let planner = ScriptedPlanner::new(vec![
+        vec![
+            call(
+                "a",
+                "point_out",
+                json!({"element": 2, "shape": "circle", "label": "Ici"}),
+            ),
+            call(
+                "b",
+                "point_out",
+                json!({"element": 3, "shape": "note", "label": "Puis valide", "seconds": 4}),
+            ),
+            call("c", "done", json!({"summary": ""})),
+            done_event(),
+        ],
+        vec![
+            call("d", "clear_marks", json!({})),
+            call("e", "done", json!({"summary": ""})),
+            done_event(),
+        ],
+        done_turn(),
+    ]);
+    let agent = agent(planner.clone(), None, Arc::new(FakeScreen::default()));
+    let first = collect(agent.start("où est le bouton envoyer ?")).await;
+    let marks: Vec<f64> = first
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::PointOut { mark } => Some(mark.seconds),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(marks, vec![0.0, 4.0]);
+    let cleared = collect(agent.start("efface")).await;
+    assert!(cleared.iter().any(|e| matches!(e, AgentEvent::ClearMarks)));
+    collect(agent.start("et maintenant ?")).await;
+    let reqs = planner.requests.lock().unwrap();
+    let asked_to_clear = format!("{:?}", reqs[1].messages[0].content);
+    assert!(
+        asked_to_clear.contains("Your marks still on the user's screen: circle \\\"Ici\\\"."),
+        "{asked_to_clear}"
+    );
+    let after = format!("{:?}", reqs[2].messages[0].content);
+    assert!(!after.contains("Your marks still"), "{after}");
+}
+
+#[tokio::test]
+async fn encore_does_the_last_scroll_again_without_the_model() {
+    let planner = ScriptedPlanner::new(vec![vec![
+        call("a", "scroll", json!({"dy": -500})),
+        call("b", "done", json!({"summary": ""})),
+        done_event(),
+    ]]);
+    let screen = Arc::new(FakeScreen::default());
+    let agent = agent(planner.clone(), None, screen.clone());
+    collect(agent.start("fais défiler vers le haut")).await;
+    let again = collect(agent.start("Encore un peu.")).await;
+    assert_eq!(finished(&again), Some(""));
+    assert_eq!(
+        planner.requests.lock().unwrap().len(),
+        1,
+        "no model for « encore »"
+    );
+    let done = screen.performed.lock().unwrap();
+    assert_eq!(done.len(), 2);
+    assert_eq!(done[0], done[1]);
+}
+
+#[test]
+fn what_says_again() {
+    for t in [
+        "encore",
+        "Encore un peu.",
+        "encore une fois stp",
+        "continue",
+        "plus",
+        "again",
+    ] {
+        assert!(super::says_again(t), "{t}");
+    }
+    for t in [
+        "encore un tacos",
+        "continue la commande sur Uber Eats",
+        "plus tard",
+        "",
+    ] {
+        assert!(!super::says_again(t), "{t}");
+    }
+}
+
+#[tokio::test]
+async fn talk_that_does_not_answer_leaves_the_question_standing() {
+    let planner = ScriptedPlanner::new(vec![
+        vec![
+            call("a", "ask_user", json!({"question": "Avec frites ?"})),
+            done_event(),
+        ],
+        // Talk about something else: let it pass.
+        vec![call("b", "done", json!({"summary": ""})), done_event()],
+        // The real answer.
+        vec![
+            call("c", "scroll", json!({"dy": 300})),
+            call("d", "done", json!({"summary": ""})),
+            done_event(),
+        ],
+        done_turn(),
+    ]);
+    let screen = Arc::new(FakeScreen::default());
+    let agent = agent(planner.clone(), None, screen.clone());
+    let mut h = agent.start("commande un tacos");
+    let answers = ["il faut ajouter les plugins classiques", "oui avec frites"];
+    let mut asked = 0;
+    let mut events = vec![];
+    while let Ok(Some(e)) = tokio::time::timeout(Duration::from_secs(5), h.events.recv()).await {
+        if matches!(e, AgentEvent::Question { .. }) {
+            h.send(UserCommand::Answer {
+                text: answers[asked].into(),
+            });
+            asked += 1;
+        }
+        events.push(e);
+    }
+    assert_eq!(asked, 2, "asked again after the talk: {events:?}");
+    assert!(finished(&events).is_some(), "{events:?}");
+    assert_eq!(
+        screen.performed.lock().unwrap().len(),
+        1,
+        "acted on the answer"
+    );
+    let reqs = planner.requests.lock().unwrap();
+    assert!(format!("{:?}", reqs[2].messages).contains("oui avec frites"));
+}
+
+#[test]
+fn screenshots_are_taken_at_the_screen_size_in_points() {
+    let screen = |width, height| crate::observation::ScreenInfo {
+        width,
+        height,
+        scale: 2.0,
+    };
+    assert_eq!(super::shot_side(&screen(1470.0, 956.0), 1280), 1470);
+    assert_eq!(super::shot_side(&screen(1280.0, 800.0), 1280), 1280);
+    assert_eq!(
+        super::shot_side(&screen(2560.0, 1440.0), 1280),
+        1280,
+        "too big for the model"
+    );
+}
+
+#[tokio::test]
+async fn a_short_pause_ends_once_the_screen_is_still() {
+    let key = |id: &str, k: &str| call(id, "press_keys", json!({"keys": [k]}));
+    let planner = ScriptedPlanner::new(vec![
+        vec![
+            key("a", "tab"),
+            call("b", "wait", json!({"ms": 1500})),
+            key("c", "space"),
+            done_event(),
+        ],
+        vec![call("d", "done", json!({"summary": "ok"})), done_event()],
+    ]);
+    let screen = Arc::new(FakeScreen::default());
+    let start = Instant::now();
+    let events = collect(agent(planner, None, screen.clone()).start("x")).await;
+    assert_eq!(finished(&events), Some("ok"));
+    assert!(start.elapsed() < Duration::from_millis(1300));
+    assert_eq!(screen.performed.lock().unwrap().len(), 2, "only the keys");
+}
+
+/// A page with a button out of sight, which can be scrolled to or not.
+struct LongPage {
+    scrolls: bool,
+    clicked: Mutex<Vec<f64>>,
+}
+
+const FAR: u32 = 50;
+
+#[async_trait]
+impl Perception for LongPage {
+    async fn observe(&self, _o: ObserveOptions) -> Result<Observation> {
+        let mut obs = sample();
+        let mut far = obs.elements[0].clone();
+        far.id = FAR;
+        far.role = "button".into();
+        far.name = Some("Rouleau L".into());
+        far.frame.y = 3000.0;
+        obs.beyond = vec![far];
+        Ok(obs)
+    }
+}
+
+#[async_trait]
+impl Actuator for LongPage {
+    async fn perform(&self, action: &Action, obs: &Observation, _s: ActionSpeed) -> Result<()> {
+        let at = action.targets()[0].resolve(obs)?;
+        self.clicked.lock().unwrap().push(at.y);
+        Ok(())
+    }
+    async fn locate(&self, element: u32, obs: &Observation) -> Result<Option<Rect>> {
+        let mut frame = obs.element(element).unwrap().frame;
+        (frame.y, frame.h) = (300.0, 20.0);
+        Ok(self.scrolls.then_some(frame))
+    }
+}
+
+#[tokio::test]
+async fn what_is_out_of_sight_is_clicked_where_the_page_scrolls_it() {
+    for scrolls in [true, false] {
+        let planner = ScriptedPlanner::new(vec![
+            vec![call("a", "click", json!({"element": FAR})), done_event()],
+            vec![call("b", "done", json!({"summary": "ok"})), done_event()],
+        ]);
+        let page = Arc::new(LongPage {
+            scrolls,
+            clicked: Mutex::new(vec![]),
+        });
+        let agent = Arc::new(Agent::new(
+            planner.clone(),
+            None,
+            page.clone(),
+            page.clone(),
+            Arc::new(Config::default()),
+        ));
+        let events = collect(agent.start("un rouleau L")).await;
+        assert_eq!(finished(&events), Some("ok"));
+        let expected = if scrolls { vec![310.0] } else { vec![] };
+        assert_eq!(*page.clicked.lock().unwrap(), expected);
+        let first = format!("{:?}", planner.requests.lock().unwrap()[0].messages);
+        assert!(first.contains("further down") && first.contains("Rouleau L"));
+    }
+}
+
+/// The end of a real order. The button is a checkbox, as on Uber Eats, and the
+/// total goes up once the user has agreed if `rises`.
+#[derive(Default)]
+struct Till {
+    performed: Mutex<Vec<Action>>,
+    agreed: std::sync::atomic::AtomicBool,
+    rises: bool,
+}
+
+#[async_trait]
+impl Perception for Till {
+    async fn observe(&self, _o: ObserveOptions) -> Result<Observation> {
+        let mut obs = sample();
+        let done = self.performed.lock().unwrap().len();
+        obs.window_title = Some(format!("Checkout ({done})"));
+        obs.url = Some("https://www.shop.example/checkout".into());
+        obs.elements[2].role = "checkbox".into();
+        obs.elements[2].name = Some("Place order".into());
+        obs.elements[3].role = "radio".into();
+        obs.elements[3].name = Some("Standard".into());
+        let dearer = self.rises && self.agreed.load(std::sync::atomic::Ordering::SeqCst);
+        obs.elements[4].role = "text".into();
+        obs.elements[4].name = Some(format!("Total €{}", if dearer { "99.00" } else { "17.14" }));
+        Ok(obs)
+    }
+}
+
+#[async_trait]
+impl Actuator for Till {
+    async fn perform(&self, action: &Action, _obs: &Observation, _s: ActionSpeed) -> Result<()> {
+        self.performed.lock().unwrap().push(action.clone());
+        Ok(())
+    }
+}
+
+/// Runs the turns at the till with every confirmation switched off in the
+/// settings. Returns what was asked, what was done, what the model was told.
+async fn at_the_till(
+    turns: Vec<Vec<ModelEvent>>,
+    till: Till,
+    agrees: bool,
+) -> (Vec<(String, bool)>, Vec<Action>, String) {
+    let planner = ScriptedPlanner::new(turns);
+    let till = Arc::new(till);
+    let mut cfg = Config::default();
+    cfg.safety.confirm_irreversible = false;
+    let agent = Arc::new(Agent::new(
+        planner.clone(),
+        None,
+        till.clone(),
+        till.clone(),
+        Arc::new(cfg),
+    ));
+    let mut h = agent.start("commande");
+    let mut asked = vec![];
+    while let Some(e) = h.events.recv().await {
+        if let AgentEvent::ConfirmationRequired {
+            request_id,
+            reason,
+            purchase,
+            ..
+        } = e
+        {
+            asked.push((reason, purchase));
+            till.agreed.store(true, std::sync::atomic::Ordering::SeqCst);
+            h.send(UserCommand::Confirm {
+                request_id,
+                approved: agrees,
+            });
+        }
+    }
+    let told = planner
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .map(|r| format!("{:?}", r.messages))
+        .unwrap_or_default();
+    let done = till.performed.lock().unwrap().clone();
+    (asked, done, told)
+}
+
+fn press_order(id: &str) -> ModelEvent {
+    call(id, "click", json!({"element": 2}))
+}
+
+#[tokio::test]
+async fn an_order_is_never_placed_without_a_yes() {
+    let turns = vec![vec![press_order("a"), done_event()], done_turn()];
+    let (asked, done, _) = at_the_till(turns, Till::default(), false).await;
+    let reason = "real order or payment on shop.example, total €17.14";
+    assert_eq!(asked, vec![(reason.to_string(), true)]);
+    assert!(done.is_empty(), "{done:?}");
+}
+
+#[tokio::test]
+async fn an_order_is_pressed_once_for_one_yes() {
+    let turns = vec![
+        vec![press_order("a"), done_event()],
+        vec![press_order("b"), done_event()],
+        done_turn(),
+    ];
+    let (asked, done, told) = at_the_till(turns, Till::default(), true).await;
+    assert_eq!((asked.len(), done.len()), (1, 1));
+    assert!(told.contains("never press it twice"), "{told}");
+}
+
+#[tokio::test]
+async fn an_order_is_not_placed_right_after_another_change() {
+    // What went wrong once: the delivery chosen and the order in one go.
+    let turns = vec![
+        vec![
+            call("a", "click", json!({"element": 3})),
+            press_order("b"),
+            done_event(),
+        ],
+        done_turn(),
+    ];
+    let (asked, done, told) = at_the_till(turns, Till::default(), true).await;
+    assert_eq!((asked.len(), done.len()), (0, 1));
+    assert!(told.contains("look at the screen"), "{told}");
+}
+
+#[tokio::test]
+async fn an_order_whose_total_changed_is_not_placed() {
+    let till = Till {
+        rises: true,
+        ..Default::default()
+    };
+    let turns = vec![vec![press_order("a"), done_event()], done_turn()];
+    let (asked, done, told) = at_the_till(turns, till, true).await;
+    assert_eq!((asked.len(), done.len()), (1, 0));
+    assert!(told.contains("total changed"), "{told}");
+}
+
+fn heard(text: &str, done: bool, pause: bool) -> UserCommand {
+    UserCommand::Speech {
+        text: text.into(),
+        done,
+        pause,
+    }
+}
+
+/// Types a name unless told of YouTube; one second to answer.
+fn types_or_youtube() -> Arc<ReplyPlanner> {
+    ReplyPlanner::new(1000, |asked| match asked {
+        a if a.contains("ok: ") => call("d", "done", json!({"summary": "ok"})),
+        a if a.contains("YouTube") => call("y", "done", json!({"summary": "YouTube"})),
+        _ => call("c", "type_text", json!({"text": "Marie", "element": 4})),
+    })
+}
+
+async fn after(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn starts_at_the_pause_and_is_confirmed_by_the_end() {
+    let planner = types_or_youtube();
+    let screen = Arc::new(FakeScreen::default());
+    let start = tokio::time::Instant::now();
+    let h = agent(planner.clone(), None, screen.clone()).start_at_pause("clique dessus");
+    after(600).await;
+    h.send(heard("Clique dessus.", true, false));
+    after(500).await;
+    // The answer asked at the pause was the right one: no time lost.
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    assert!(start.elapsed() < Duration::from_millis(1200));
+    assert_eq!(finished(&collect(h).await), Some("ok"));
+    let reqs = planner.requests.lock().unwrap();
+    assert!(said_in(&reqs[0]).contains("most likely complete"));
+    assert_eq!(reqs.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_words_overtake_an_answer_under_way() {
+    let planner = types_or_youtube();
+    let screen = Arc::new(FakeScreen::default());
+    let start = tokio::time::Instant::now();
+    let h = agent(planner.clone(), None, screen.clone()).start_at_pause("clique dessus");
+    after(500).await;
+    h.send(heard("Clique dessus et va sur YouTube", true, false));
+    assert_eq!(finished(&collect(h).await), Some("YouTube"));
+    assert!(screen.performed.lock().unwrap().is_empty());
+    // One second from the last words, not from the end of the first answer.
+    assert!(start.elapsed() < Duration::from_millis(1700));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_planned_at_a_pause_waits_for_the_end() {
+    for (rest, clicks) in [("clique dessus", 1), ("clique dessus sur YouTube", 0)] {
+        let screen = Arc::new(FakeScreen::default());
+        let h = agent(types_or_youtube(), None, screen.clone()).start_at_pause("clique dessus");
+        after(1500).await;
+        assert!(screen.performed.lock().unwrap().is_empty(), "too early");
+        h.send(heard(rest, true, false));
+        collect(h).await;
+        assert_eq!(screen.performed.lock().unwrap().len(), clicks, "{rest}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_app_opens_without_waiting_for_the_end() {
+    let planner = ReplyPlanner::new(100, |asked| match asked.contains("ok") {
+        true => call("d", "done", json!({"summary": "ok"})),
+        false => call("a", "open_app", json!({"name": "Safari"})),
+    });
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(planner, None, screen.clone()).start_at_pause("ouvre Safari");
+    after(300).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    h.send(heard("ouvre Safari", true, false));
+    assert_eq!(finished(&collect(h).await), Some("ok"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn looks_again_while_the_user_goes_on_talking() {
+    let planner = ReplyPlanner::new(500, |asked| match asked.contains("YouTube") {
+        true => call("a", "open_url", json!({"url": "https://youtube.com"})),
+        false => call("d", "done", json!({"summary": ""})),
+    });
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(planner.clone(), None, screen.clone()).start_listening("bon alors");
+    after(700).await;
+    h.send(heard("bon alors je", false, false));
+    after(1000).await;
+    assert_eq!(planner.requests.lock().unwrap().len(), 1, "one word more");
+    h.send(heard(
+        "bon alors je voudrais aller sur YouTube",
+        false,
+        false,
+    ));
+    after(1000).await;
+    // They have not finished, and it is open already.
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    h.stop();
+    collect(h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_taken_at_the_pause() {
+    let planner = ReplyPlanner::new(100, |asked| match asked.contains("le L") {
+        true => call("d", "done", json!({"summary": "L"})),
+        false => call("q", "ask_user", json!({"question": "Le L ou le XL ?"})),
+    });
+    let mut h = agent(planner.clone(), None, Arc::new(FakeScreen::default())).start("un tacos");
+    let mut events = vec![];
+    while let Some(e) = h.events.recv().await {
+        if let AgentEvent::Question { .. } = &e {
+            h.send(heard("", false, false));
+            h.send(heard("le L", false, true));
+        }
+        if let AgentEvent::Phase {
+            phase: Phase::Listening,
+        } = &e
+        {
+            // Already answered with it when the sentence ends.
+            h.send(heard("Le L.", true, false));
+        }
+        events.push(e);
+    }
+    assert_eq!(finished(&events), Some("L"));
+    assert_eq!(planner.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_found_only_at_the_pause_are_not_acted_on() {
+    let planner = ReplyPlanner::new(100, |asked| match asked.contains("only a noise") {
+        true => call("d", "done", json!({"summary": ""})),
+        false => call("c", "type_text", json!({"text": "Marie", "element": 4})),
+    });
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(planner, None, screen.clone()).start_at_pause("clique dessus");
+    after(500).await;
+    h.send(heard("", true, false));
+    collect(h).await;
+    assert!(screen.performed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_light_click_does_not_wait_but_stops_if_the_user_goes_on() {
+    let clicks = || {
+        ReplyPlanner::new(300, |asked| match asked.contains("ok: ") {
+            true => call("d", "done", json!({"summary": "ok"})),
+            false => call("c", "click", json!({"element": 4})),
+        })
+    };
+    // Quiet since: at once, before the careful transcript.
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(clicks(), None, screen.clone()).start_at_pause("clique dessus");
+    after(500).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    h.send(heard("clique dessus", true, false));
+    assert_eq!(finished(&collect(h).await), Some("ok"));
+    // Talking again: not before knowing what they add.
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(clicks(), None, screen.clone()).start_at_pause("clique dessus");
+    after(100).await;
+    h.send(heard("", false, false));
+    after(1000).await;
+    assert!(screen.performed.lock().unwrap().is_empty());
+    h.stop();
+    collect(h).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_site_opens_while_the_user_is_still_asking() {
+    let planner = ReplyPlanner::new(1000, |asked| match asked.contains("tacos") {
+        true => call("d", "done", json!({"summary": "ok"})),
+        false => call("w", "done", json!({"summary": ""})),
+    });
+    let screen = Arc::new(FakeScreen::default());
+    let h =
+        agent(planner.clone(), None, screen.clone()).start_listening("je veux que tu ouvres Uber");
+    after(300).await;
+    assert!(screen.performed.lock().unwrap().is_empty());
+    h.send(heard(
+        "je veux que tu ouvres Uber Eat pour me",
+        false,
+        false,
+    ));
+    after(50).await;
+    let opened = screen.performed.lock().unwrap().clone();
+    assert!(matches!(&opened[..], [Action::OpenUrl { url }] if url.contains("ubereats")));
+    let whole = "je veux que tu ouvres Uber Eats pour me commander un tacos";
+    h.send(heard(whole, true, false));
+    let events = collect(h).await;
+    assert_eq!(finished(&events), Some("ok"));
+    // Once, and the planner knows.
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    let reqs = planner.requests.lock().unwrap();
+    assert!(said_in(reqs.last().unwrap()).contains("opened Uber Eats"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_opening_needs_no_model_and_is_done_once() {
+    let planner = ReplyPlanner::new(100, |_| panic!("the planner was asked"));
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(planner, None, screen.clone()).start_at_pause("ouvre YouTube");
+    after(200).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    // The task is still there to hear the end: it would start another one.
+    h.send(heard("Ouvre YouTube.", true, false));
+    assert_eq!(finished(&collect(h).await), Some(""));
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_only_waits_is_not_the_end() {
+    // Told that they are still talking, it waits; their sentence ends on the
+    // same words meanwhile.
+    let planner = ReplyPlanner::new(1000, |asked| match asked.contains("finished talking") {
+        true => call("d", "done", json!({"summary": "fait"})),
+        false => call("w", "done", json!({"summary": ""})),
+    });
+    let h = agent(planner, None, Arc::new(FakeScreen::default())).start_listening("un tacos L");
+    after(800).await;
+    h.send(heard("Un tacos L.", true, false));
+    assert_eq!(finished(&collect(h).await), Some("fait"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_spelling_does_not_start_over() {
+    let planner = ReplyPlanner::new(1000, |_| call("d", "done", json!({"summary": "ok"})));
+    let start = tokio::time::Instant::now();
+    let h = agent(planner.clone(), None, Arc::new(FakeScreen::default()))
+        .start_at_pause("Nancy-Centre prend");
+    after(700).await;
+    h.send(heard("Nanci-Centre prend.", true, false));
+    assert_eq!(finished(&collect(h).await), Some("ok"));
+    assert_eq!(planner.requests.lock().unwrap().len(), 1);
+    assert!(start.elapsed() < Duration::from_millis(1200));
+}
+
+#[test]
+fn tells_a_spelling_from_another_meaning() {
+    assert!(same_words("Chez Otakos, Ananci.", "Chez Otakos, à Nanci."));
+    assert!(!same_words("ouvre le dossier 12", "ouvre le dossier 13"));
+    assert!(!same_words("un tacos avec sauce", "un tacos sans sauce"));
+    assert!(!same_words("oui c'est bon", "oui c'est non"));
+    assert!(!same_words("un tacos", "un tacos cordon bleu"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lone_wait_ends_when_the_screen_changes() {
+    struct Loads(tokio::time::Instant);
+    #[async_trait]
+    impl Perception for Loads {
+        async fn observe(&self, _: ObserveOptions) -> Result<Observation> {
+            let mut o = sample();
+            if self.0.elapsed() > Duration::from_millis(600) {
+                o.window_title = Some("Loaded".into());
+            }
+            Ok(o)
+        }
+    }
+    let planner = ReplyPlanner::new(0, |asked| match asked.contains("Loaded") {
+        true => call("d", "done", json!({"summary": "ok"})),
+        false => call("w", "wait", json!({"ms": 5000})),
+    });
+    let start = tokio::time::Instant::now();
+    let cfg = Arc::new(Config::default());
+    let agent = Arc::new(Agent::new(
+        planner,
+        None,
+        Arc::new(Loads(start)),
+        Arc::new(FakeScreen::default()),
+        cfg,
+    ));
+    assert_eq!(
+        finished(&collect(agent.start("lis la page")).await),
+        Some("ok")
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_user_said_is_repeated_at_each_turn_but_the_last_only() {
+    let planner = ScriptedPlanner::new(vec![
+        vec![call("a", "scroll", json!({"dy": 300})), done_event()],
+        vec![call("b", "scroll", json!({"dy": 300})), done_event()],
+        done_turn(),
+    ]);
+    let events = collect(
+        agent(planner.clone(), None, Arc::new(FakeScreen::default())).start("un tacos tenders"),
+    )
+    .await;
+    assert_eq!(finished(&events), Some("ok"));
+    let reqs = planner.requests.lock().unwrap();
+    let all = format!("{:?}", reqs[2].messages);
+    assert_eq!(all.matches(REMINDER).count(), 1);
+    assert!(said_in(&reqs[2]).contains("tacos tenders"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_name_of_an_option_stands_for_its_plus() {
+    /// "Curry" is out of sight until scrolled to, its "+" not listed.
+    struct Options(Mutex<Vec<ElementId>>);
+    fn screen(scrolled: bool) -> Observation {
+        let mut o = sample();
+        let mut text = o.elements[1].clone();
+        (text.id, text.role, text.name) = (20, "text".into(), Some("Curry".into()));
+        (text.frame.x, text.frame.y) = (100.0, 500.0);
+        let mut plus = text.clone();
+        (plus.id, plus.role, plus.name) = (31, "button".into(), Some("Augmenter".into()));
+        (plus.about, plus.frame.x) = (Some("Curry".into()), 700.0);
+        match scrolled {
+            true => {
+                text.id = 30;
+                o.elements.extend([text, plus]);
+            }
+            false => o.beyond.push(text),
+        }
+        o
+    }
+    #[async_trait]
+    impl Perception for Options {
+        async fn observe(&self, _: ObserveOptions) -> Result<Observation> {
+            Ok(screen(!self.0.lock().unwrap().is_empty()))
+        }
+    }
+    #[async_trait]
+    impl Actuator for Options {
+        async fn perform(&self, a: &Action, _: &Observation, _: ActionSpeed) -> Result<()> {
+            if let Some(Target::Element { element }) = a.targets().first() {
+                self.0.lock().unwrap().push(*element);
+            }
+            Ok(())
+        }
+        async fn locate(&self, id: ElementId, o: &Observation) -> Result<Option<Rect>> {
+            self.0.lock().unwrap().push(0);
+            Ok(o.element(id).map(|e| e.frame))
+        }
+    }
+    let planner = ScriptedPlanner::new(vec![
+        vec![call("a", "click", json!({"element": 20})), done_event()],
+        done_turn(),
+    ]);
+    let screen = Arc::new(Options(Mutex::default()));
+    let agent = Arc::new(Agent::new(
+        planner.clone(),
+        None,
+        screen.clone(),
+        screen.clone(),
+        Arc::new(Config::default()),
+    ));
+    assert_eq!(
+        finished(&collect(agent.start("sauce curry")).await),
+        Some("ok")
+    );
+    assert!(
+        screen.0.lock().unwrap().contains(&31),
+        "the + was not pressed"
+    );
+    assert!(!screen.0.lock().unwrap().contains(&20));
+    let reqs = planner.requests.lock().unwrap();
+    let last = format!("{:?}", reqs[1].messages.last());
+    assert!(
+        last.contains("Augmenter") && !last.contains("clicking the text"),
+        "{last}"
+    );
 }

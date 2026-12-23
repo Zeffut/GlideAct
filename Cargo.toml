@@ -46,3 +46,12 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# These go through every pixel of the screen and every sample of the
+# microphone: unoptimized, a screenshot takes 640 ms instead of 10.
+[profile.dev.package.glide-platform]
+opt-level = 3
+[profile.dev.package.glide-voice]
+opt-level = 3
+[profile.dev.package.glide-core]
+opt-level = 1

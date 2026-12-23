@@ -32,6 +32,7 @@ export const api = {
   focusOverlay: () => invoke<void>("focus_overlay"),
   openSettings: () => invoke<void>("open_settings"),
   marks: () => invoke<ShownMark[]>("marks"),
+  clearMarks: () => invoke<void>("clear_screen_marks"),
 };
 
 export const onAgent = (f: (e: AgentEvent) => void): Promise<UnlistenFn> =>
@@ -42,3 +43,4 @@ export const onSummoned = (f: (missing: MissingKeys) => void): Promise<UnlistenF
   listen<MissingKeys>("summoned", (e) => f(e.payload));
 export const onMark = (f: (m: ShownMark) => void): Promise<UnlistenFn> =>
   listen<ShownMark>("mark", (e) => f(e.payload));
+export const onClearMarks = (f: () => void): Promise<UnlistenFn> => listen("clear_marks", () => f());

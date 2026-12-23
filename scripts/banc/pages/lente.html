@@ -1,0 +1,16 @@
+<!doctype html><html lang="fr"><meta charset="utf-8"><title>Banc lente</title><script src="commun.js"></script>
+<style>body{font:16px sans-serif;margin:40px}a{display:block;margin:20px 0;font-size:20px}#f{position:fixed;inset:0;background:#0008}#f div{background:#fff;margin:80px auto;padding:30px;width:500px}</style>
+<h1>Chez Marcel</h1>
+<a href="#" data-n="Burger simple">Burger simple 8,90 €</a><a href="#" data-n="Burger double">Burger double 11,90 €</a><a href="#" data-n="Burger végé">Burger végé 9,90 €</a>
+<p id="p">Panier : 0 article</p>
+<script>
+// Comme les vrais sites : l'adresse change tout de suite, la fiche arrive 2,3 s après,
+// et un clic à côté la referme. Un second clic impatient la referme donc aussitôt.
+let ouvre=null
+function ferme(){document.getElementById("f")?.remove();history.replaceState(null,"",location.pathname)}
+function fiche(n){const f=document.createElement("div");f.id="f";f.innerHTML=`<div role="dialog" aria-modal="true" aria-label="${n}"><h2>${n}</h2><button>Ajouter au panier</button></div>`;
+f.onclick=e=>{if(e.target===f)ferme()};f.querySelector("button").onclick=()=>{ferme();note("panier",[...(window.panier||[]),n]);window.panier=[...(window.panier||[]),n];p.textContent="Panier : "+window.panier.length+" article"};document.body.append(f)}
+for(const a of document.querySelectorAll("a"))a.onclick=e=>{e.preventDefault();window.clics=(window.clics||0)+1;note("clics",window.clics);
+if(ouvre){clearTimeout(ouvre);ouvre=null;ferme();return}
+ouvre=setTimeout(()=>{ouvre=null;fiche(a.dataset.n)},2300);history.replaceState(null,"",location.pathname+"?fiche="+a.dataset.n.replaceAll(" ","-"))}
+</script></html>
