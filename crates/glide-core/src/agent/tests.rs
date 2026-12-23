@@ -2001,7 +2001,7 @@ async fn an_app_opens_without_waiting_for_the_end() {
 
 #[tokio::test(start_paused = true)]
 async fn looks_again_while_the_user_goes_on_talking() {
-    let planner = ReplyPlanner::new(500, |asked| match asked.contains("YouTube") {
+    let planner = ReplyPlanner::new(500, |asked| match asked.contains("horaires") {
         true => call("a", "open_url", json!({"url": "https://youtube.com"})),
         false => call("d", "done", json!({"summary": ""})),
     });
@@ -2012,7 +2012,7 @@ async fn looks_again_while_the_user_goes_on_talking() {
     after(1000).await;
     assert_eq!(planner.requests.lock().unwrap().len(), 1, "one word more");
     h.send(heard(
-        "bon alors je voudrais aller sur YouTube",
+        "bon alors je voudrais voir les horaires",
         false,
         false,
     ));
@@ -2289,4 +2289,129 @@ async fn the_name_of_an_option_stands_for_its_plus() {
         last.contains("Augmenter") && !last.contains("clicking the text"),
         "{last}"
     );
+}
+
+/// What the planner did by the time `then` ms had gone by, mid-sentence.
+async fn midway(first: Vec<ModelEvent>, then: u64) -> (Arc<FakeScreen>, TaskHandle) {
+    let first = Mutex::new(Some(first));
+    let planner = ReplyPlanner::new(100, move |_| {
+        let done = || call("d", "done", json!({"summary": ""}));
+        first
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|mut v| v.pop())
+            .unwrap_or_else(done)
+    });
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(planner, None, screen.clone()).start_listening("choisis la première et");
+    after(then).await;
+    (screen, h)
+}
+
+#[tokio::test(start_paused = true)]
+async fn acts_while_the_user_goes_on_but_holds_what_commits() {
+    // Typed, not sent: at once.
+    let typed = call("t", "type_text", json!({"text": "bonjour"}));
+    let (screen, _h) = midway(vec![typed], 400).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    // Return may send it: once the sentence is over on the same words.
+    let sent = || call("t", "type_text", json!({"text": "bonjour", "submit": true}));
+    let (screen, h) = midway(vec![sent()], 400).await;
+    assert!(screen.performed.lock().unwrap().is_empty());
+    h.send(heard("Choisis la première et.", true, false));
+    after(300).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    // Not when the rest of the sentence changes it.
+    let (screen, h) = midway(vec![sent()], 400).await;
+    h.send(heard(
+        "choisis la première et surtout ne l'envoie pas",
+        true,
+        false,
+    ));
+    after(300).await;
+    assert!(screen.performed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_words_end_a_wait() {
+    let planner = ReplyPlanner::new(100, |asked| match asked.contains("cordon bleu") {
+        true => call("t", "type_text", json!({"text": "cordon bleu"})),
+        false => call("w", "wait", json!({"ms": 2500})),
+    });
+    let screen = Arc::new(FakeScreen::default());
+    let h = agent(planner, None, screen.clone()).start_listening("je veux un tacos");
+    after(500).await;
+    h.send(heard("je veux un tacos cordon bleu", false, false));
+    after(400).await;
+    assert!(!screen.performed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn presses_what_is_named_before_the_planner_has_read_it() {
+    struct Names;
+    #[async_trait]
+    impl FastJudge for Names {
+        async fn judge(
+            &self,
+            state: &str,
+            q: BTreeMap<String, Question>,
+        ) -> Result<BTreeMap<String, Answer>> {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let latest = state.split("latest words: ").nth(1).unwrap_or_default();
+            let latest = latest.lines().next().unwrap_or_default();
+            // 3 is "Delete".
+            let key = match latest {
+                l if l.contains("supprimer") => "3",
+                l if l.contains("fichier") => "4",
+                _ => "none",
+            };
+            let choice = Answer::Choice {
+                key: key.into(),
+                confidence: 0.95,
+            };
+            Ok(q.keys()
+                .map(|k| match k.as_str() {
+                    "element" => (k.clone(), choice.clone()),
+                    _ => (k.clone(), Answer::YesNo { p_yes: 0.9 }),
+                })
+                .collect())
+        }
+    }
+    let planner = ReplyPlanner::new(1100, |_| call("d", "done", json!({"summary": ""})));
+    let screen = Arc::new(FakeScreen::default());
+    let h = Arc::new(Agent::new(
+        planner,
+        Some(Arc::new(Names)),
+        screen.clone(),
+        screen.clone(),
+        Arc::new(Config::default()),
+    ))
+    .start_listening("alors dans la fenêtre");
+    after(600).await;
+    assert!(screen.performed.lock().unwrap().is_empty());
+    h.send(heard(
+        "alors dans la fenêtre ouvrir le fichier",
+        false,
+        false,
+    ));
+    after(300).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    // The same words again press nothing more.
+    h.send(heard(
+        "alors dans la fenêtre ouvrir le fichier voilà merci",
+        false,
+        false,
+    ));
+    after(600).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    // What deletes waits for the planner and the end of the sentence.
+    h.send(heard(
+        "alors dans la fenêtre ouvrir le fichier voilà merci supprimer",
+        false,
+        false,
+    ));
+    after(600).await;
+    assert_eq!(screen.performed.lock().unwrap().len(), 1);
+    h.stop();
 }

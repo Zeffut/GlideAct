@@ -163,4 +163,13 @@ pub enum UserCommand {
     Pause,
     Resume,
     Stop,
+    /// From the agent to itself: the words the user is saying name this
+    /// element of the screen.
+    #[doc(hidden)]
+    #[serde(skip)]
+    Named {
+        element: u32,
+        name: String,
+        words: String,
+    },
 }

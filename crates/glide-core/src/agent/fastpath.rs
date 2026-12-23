@@ -176,6 +176,93 @@ pub async fn decide(
     }))
 }
 
+/// How sure the fast model must be that the words name that element. Less than
+/// for a whole request: it is one light click, seen at once and easily undone,
+/// and the planner reads the same words right after.
+pub const MIN_NAMED: f32 = 0.65;
+/// Talking about it ("les tenders, c'est pas bon") stays under 0.3.
+const MIN_WANTED: f32 = 0.45;
+
+/// What the user's latest words name on the screen, while they go on talking:
+/// pressed at once, long before the planner has read them. Only something
+/// named plainly; anything else is for the planner.
+pub async fn named(
+    judge: &dyn FastJudge,
+    so_far: &str,
+    latest: &str,
+    done: impl Fn(u32) -> bool,
+    obs: &Observation,
+    min_confidence: f32,
+) -> Result<Option<u32>> {
+    let beyond = obs.beyond.iter().filter(|e| {
+        let short = |n: &str| !n.trim().is_empty() && n.chars().count() <= 60;
+        e.name.as_deref().is_some_and(short)
+    });
+    let mut options = vec![(
+        "none".to_string(),
+        "No element, or not sure: the latest words do not name one, name something the user does \
+         not want (\"not\", \"pas\"), only talk about it, name something to find elsewhere, or \
+         are cut too short to tell which one."
+            .to_string(),
+    )];
+    options.extend(candidates(obs));
+    options.extend(beyond.map(|e| (e.id.to_string(), e.label())));
+    // Chosen already, it would only compete with what comes next.
+    options.retain(|(id, _)| !id.parse().is_ok_and(&done));
+    options.truncate(MAX_CHOICE_OPTIONS);
+    let mut q = BTreeMap::new();
+    q.insert(
+        "element".to_string(),
+        Question::Choice {
+            instructions: "The user is giving spoken instructions, in the middle of a sentence. \
+                           Which element of the screen do their latest words name, for it to be \
+                           pressed, ticked, chosen or added now? An option can be called \
+                           \"sans sauce\" or \"no drink\": saying it is naming it."
+                .into(),
+            options,
+        },
+    );
+    q.insert(
+        "wanted".to_string(),
+        Question::yes_no(
+            "Do the user's latest words ask for something that is on this screen to be pressed, \
+             ticked, chosen, opened or added right now, and is it not done yet? \"Sans boisson\" or \
+             \"no onions\" asks for the option of that name when the screen has one: yes.",
+        ),
+    );
+    let state = format!(
+        "What the user has said so far: {so_far}\nTheir latest words: {latest}\n\nScreen:\n{}",
+        obs.to_compact_text(250)
+    );
+    let answers = judge.judge(&state, q).await?;
+    let wanted = answers.get("wanted").and_then(Answer::p_yes).unwrap_or(0.0);
+    let Some((id, sure)) = answers.get("element").and_then(Answer::choice) else {
+        return Ok(None);
+    };
+    // Whole numbers: the log takes long decimals for card numbers.
+    let percent = |p: f32| (p * 100.0).round() as u32;
+    tracing::debug!(
+        wanted = percent(wanted),
+        sure = percent(sure),
+        "\"{latest}\" names {id}"
+    );
+    let Ok(id) = id.parse::<u32>() else {
+        return Ok(None);
+    };
+    // "Sans boisson" sounds like a refusal, and is the name of the option.
+    let mut all = obs.elements.iter().chain(&obs.beyond);
+    let name = all.find(|e| e.id == id).and_then(|e| e.name.as_deref());
+    let without = name.is_some_and(|n| {
+        let n = n.trim().to_lowercase();
+        ["sans ", "no ", "without "]
+            .iter()
+            .any(|w| n.starts_with(w))
+            && latest.to_lowercase().ends_with(&n)
+    });
+    let asked = wanted >= MIN_WANTED && sure >= min_confidence;
+    Ok((asked || without && sure >= 0.5).then_some(id))
+}
+
 /// Probability that the goal has been reached, used to stop without another planner turn.
 pub async fn goal_reached(
     judge: &dyn FastJudge,

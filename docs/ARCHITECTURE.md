@@ -70,8 +70,9 @@ scripted fakes (`crates/glide-core/src/agent/tests.rs`).
    on the first words of a sentence. The words that follow (`done: false`) reach the planner
    on its next turn as "still talking, so far: …"; the whole utterance (`done: true`) as
    "finished". While the user talks, `done` or a plain answer does not end the task: it waits
-   (`Phase::Listening`) for more words, gathered for 250 ms, or for the end of the sentence
-   (8 s at most); after a turn with nothing to do, three more words are worth another one. Words that only extend what the planner saw never cancel its batch; words
+   (`Phase::Listening`) for more words or for the end of the sentence (8 s at most). Only words
+   that say something are worth a turn (`telling_words`: not "avec de la"), and one that comes
+   while the planner was asked with nothing new drops that request. They end a `wait` too. Words that only extend what the planner saw never cancel its batch; words
    that contradict it ("Safari… non, Chrome") do. A new utterance during a task sends an
    empty `Speech` first, so the task does not end in the middle of it.
    **Pause** (`Agent::start_at_pause`, `Speech { pause: true }`): when the user goes quiet, the
@@ -84,9 +85,18 @@ scripted fakes (`crates/glide-core/src/agent/tests.rs`).
    A careful transcript that only spells a name otherwise ("Nanci", "Nancy") starts nothing
    over (`same_words`; never when a number, a negation or "sans"/"avec" differs). A planner
    told "still talking" that answers with nothing to do is asked again once the sentence is over.
+   **Named on the screen** (`fastpath::named`): at each such word, the fast model is asked, next to
+   the planner, which element of the screen the latest words name, "none" included. Sure enough
+   and a light click (`safety::is_light_click`), it is pressed at once; the planner's request
+   under way is dropped and asked again with what was done, to go on or undo it. Each thing is
+   pressed once that way (`tapped`): a second one, or taking it back, is for the planner.
+   In mid-sentence the planner's own actions run if they can be taken back
+   (`safety::is_reversible`: light clicks, text not sent, searches, moving around); the others
+   wait for the end of the sentence, and are dropped if it says something else.
    **Reflex** (`agent/reflex.rs`): "ouvre Uber Eats pour me…" opens the app or the site while
    the user goes on, before any model has read it. Only for a name that is known (installed
-   apps, a list of common sites) and complete, after words that are plainly a request; not when
+   apps, a list of common sites) and complete (no longer name starts like it), after words that are plainly a request, or after
+   "sur" in "commande un tacos sur…"; not when
    a preference names it, nor when a window already shows it. The planner is told.
    A lone `wait` ends as soon as the screen has changed and settled.
    In a list of options with a "+" each, a click on the name presses its "+" (`adds_instead`),

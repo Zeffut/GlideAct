@@ -225,7 +225,10 @@ pub(crate) fn is_light_click(action: &Action, obs: &Observation) -> bool {
     else {
         return false;
     };
-    let name = obs.element(*element).and_then(|e| e.name.as_deref());
+    let e = obs.element(*element);
+    let name = e.and_then(|e| e.name.as_deref());
+    // "Payer le loyer" in a list of tasks: ticking it pays nothing.
+    let ticks = e.is_some_and(|e| e.role == "checkbox");
     let committing = |n: &str| {
         let more = [
             "ok",
@@ -240,8 +243,58 @@ pub(crate) fn is_light_click(action: &Action, obs: &Observation) -> bool {
         RISKY_WORDS.iter().chain(&more).any(|w| contains_word(n, w))
     };
     with.is_empty()
-        && name.is_some_and(|n| !n.trim().is_empty() && !committing(n))
+        && name.is_some_and(|n| !n.trim().is_empty() && (ticks || !committing(n)))
         && crate::purchase::of(action, obs, None).is_none()
+}
+
+/// What the user can still change by going on with their sentence: a light
+/// click, words typed but not sent, a search, moving around with the keyboard.
+pub(crate) fn is_reversible(action: &Action, obs: &Observation) -> bool {
+    match action {
+        Action::Click { .. } => is_light_click(action, obs),
+        Action::TypeText {
+            text,
+            target,
+            submit,
+        } => {
+            if !crate::vault::Vault::tags_in(text).is_empty() {
+                return false;
+            }
+            if !submit && !text.contains(['\n', '\r']) {
+                return true;
+            }
+            let field = match target {
+                Some(crate::action::Target::Element { element }) => obs.element(*element),
+                Some(_) => None,
+                None => obs.focused(),
+            };
+            field.is_some_and(is_search_field) && !text.contains(['\n', '\r'])
+        }
+        Action::PressKeys { keys } => {
+            let keys: Vec<String> = keys.iter().map(|k| normalize_key(k)).collect();
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            matches!(
+                keys[..],
+                ["cmd", "t" | "l" | "f" | "n" | "c" | "a" | "[" | "]"]
+                    | ["tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown"]
+                    | ["shift", "tab"]
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Return in it looks something up, and sends nothing to anyone.
+fn is_search_field(e: &UiElement) -> bool {
+    const WORDS: &[&str] = &["search", "rechercher", "recherche", "chercher", "find"];
+    let named = || {
+        [e.name.as_deref(), e.description.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|t| WORDS.iter().any(|w| contains_word(t, w)))
+    };
+    e.role == "searchfield"
+        || (matches!(e.role.as_str(), "textfield" | "combobox") && named() && !is_message_field(e))
 }
 
 pub fn rule_check(

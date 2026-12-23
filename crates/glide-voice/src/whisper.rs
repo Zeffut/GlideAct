@@ -268,8 +268,10 @@ fn hint_prompt(words: &[String]) -> String {
 fn decode_wav(wav: &[u8]) -> Vec<f32> {
     wav.get(44..)
         .unwrap_or_default()
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b) as f32 / i16::MAX as f32)
         .collect()
 }
 

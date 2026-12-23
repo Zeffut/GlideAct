@@ -16,7 +16,7 @@ The idea is the same as OpenAI's Skydive, with three differences:
 
 > Status: **v0.1, in daily testing on one Mac** (macOS 27). Voice, a real model (Claude Haiku
 > 5.5) and whole tasks on web pages and in Mac apps work; mistakes still happen, so keep an eye
-> on what it does. 243 automatic tests. See the [roadmap](#roadmap).
+> on what it does. 246 automatic tests. See the [roadmap](#roadmap).
 
 ## How it's fast
 
@@ -52,6 +52,10 @@ the end of the sentence, and the last words win ("Safari… non, Chrome"). In a 
 
 - **Reflex**: a known app or site named in a request ("ouvre Uber Eats pour me commander…")
   is opened as soon as its name is heard, before any model has read the sentence.
+- **As you speak**: each time a word that matters is heard, the fast model looks for what it
+  names on the screen and presses it (light, undoable clicks only), while the planner reads the
+  sentence behind it, does the rest and corrects. What sends, deletes, validates or orders is
+  held until you have finished.
 - **Pauses**: when you go quiet, a quick transcript is acted on at once; anything that types,
   sends or validates waits for the careful one.
 - **One turn per form**: all the choices of a dialog (options, boxes, quantities) are made in
@@ -59,6 +63,8 @@ the end of the sentence, and the last words win ("Safari… non, Chrome"). In a 
 
 On recorded screens with Claude Haiku 5.5, the median time from the last word to the first
 action is 0.8 s (simulated speech, 30 runs of 6 requests; a real page adds its own delays).
+In the middle of a long sentence, it is 0.8 s after the word that asks for it, the time to hear
+it included (15 runs of 5 sentences; it was 3.6 s when the planner alone read them).
 
 **Showing, not only doing**: `point_out` draws over the screen, in a window that lets every
 click through: a circle around something, an arrow to it, a marker or a box, with a label.

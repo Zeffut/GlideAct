@@ -67,6 +67,26 @@ const VERBS: &[&str] = &[
 /// "va sur", "aller sur": only before a site or an app known by name.
 const GOING: &[&str] = &["va", "vas", "aller", "ailles", "allez", "retourne", "go"];
 const TO: &[&str] = &["sur", "dans", "à", "to"];
+/// "Commande un tacos sur Uber Eats", "cherche une vidéo sur YouTube": the
+/// site named after "sur". Said right after "commande", it is the site too.
+const ORDERING: &[&str] = &["commande", "commandes", "commander", "commandez", "order"];
+const SEEKING: &[&str] = &[
+    "cherche",
+    "cherches",
+    "chercher",
+    "cherchez",
+    "recherche",
+    "recherches",
+    "rechercher",
+    "trouve",
+    "trouves",
+    "trouver",
+    "regarde",
+    "regardes",
+    "regarder",
+    "search",
+    "find",
+];
 
 /// What may come before the verb without changing what is asked.
 const LEAD_IN: &[&str] = &[
@@ -221,6 +241,25 @@ fn known(heard: &str, apps: &[String]) -> Option<(Action, String)> {
     Some((Action::OpenUrl { url }, name.to_string()))
 }
 
+/// The longest known name that starts there, and its number of words.
+fn named(said: &[String], at: usize, apps: &[String]) -> Option<(usize, (Action, String))> {
+    (1..=4)
+        .rev()
+        .filter(|n| at + n <= said.len())
+        .find_map(|n| Some((n, known(&said[at..at + n].concat(), apps)?)))
+}
+
+/// These last words may be the start of a longer name: "Google" of "Google
+/// Docs".
+fn may_go_on(words: &[String], apps: &[String]) -> bool {
+    let so_far = words.concat();
+    let names = apps.iter().map(String::as_str);
+    let names = names.chain(SITES.iter().chain(ALIASES).map(|(n, _)| *n));
+    names
+        .map(key)
+        .any(|n| n.len() > so_far.len() + 1 && n.starts_with(&so_far))
+}
+
 /// What the words ask to open. `complete`: the user has stopped talking.
 pub fn find(words: &str, complete: bool, apps: &[String]) -> Option<Leap> {
     // "l'app" is two words, "Uber Eats," one.
@@ -233,9 +272,27 @@ pub fn find(words: &str, complete: bool, apps: &[String]) -> Option<Leap> {
         .filter(|w| !w.is_empty())
         .collect();
     let is = |i: usize, list: &[&str]| said.get(i).is_some_and(|w| list.contains(&w.as_str()));
-    let verb = (0..said.len()).find(|&i| is(i, VERBS) || (is(i, GOING) && is(i + 1, TO)))?;
+    let looks = |i: usize| is(i, ORDERING) || is(i, SEEKING);
+    let verb =
+        (0..said.len()).find(|&i| is(i, VERBS) || looks(i) || (is(i, GOING) && is(i + 1, TO)))?;
     if !(0..verb).all(|i| is(i, LEAD_IN)) {
         return None;
+    }
+    if looks(verb) {
+        let direct = (verb + 1..=verb + 1).filter(|_| is(verb, ORDERING));
+        let after = (verb + 1..said.len())
+            .filter(|&i| is(i, &["sur", "on"]))
+            .map(|i| i + 1);
+        return direct.chain(after).find_map(|at| {
+            let (n, (action, name)) = named(&said, at, apps)?;
+            let site = matches!(action, Action::OpenUrl { .. });
+            let sure = complete || at + n < said.len() || !may_go_on(&said[at..], apps);
+            (site && sure).then_some(Leap {
+                action,
+                name,
+                only: false,
+            })
+        });
     }
     let mut at = verb + if is(verb, VERBS) { 1 } else { 2 };
     let from = at;
@@ -246,19 +303,17 @@ pub fn find(words: &str, complete: bool, apps: &[String]) -> Option<Leap> {
     if at > from && !is(at - 1, &["app", "lapp", "application"]) && is(at, COMMON) {
         return None;
     }
-    let (n, (action, name)) = (1..=4)
-        .rev()
-        .filter(|n| at + n <= said.len())
-        .find_map(|n| Some((n, known(&said[at..at + n].concat(), apps)?)))?;
+    let (n, (action, name)) = named(&said, at, apps)?;
     let next = at + n;
     let ends = next == said.len();
-    if !(ends && complete || is(next, GOES_ON)) {
+    let whole = complete || !may_go_on(&said[at..], apps);
+    if !(ends && whole || is(next, GOES_ON)) {
         return None;
     }
     Some(Leap {
         action,
         name,
-        only: ends,
+        only: ends && complete,
     })
 }
 
@@ -315,6 +370,26 @@ mod tests {
             ("va sur YouTube.", true, "YouTube", true),
             ("ouvre Google Chrome", true, "Google Chrome", true),
             ("lance l'app Mail", true, "Mail", true),
+            // No need for the next word once the name is whole.
+            ("ouvre Safari", false, "Safari", false),
+            (
+                "Ok, je veux que tu commandes Uber Eats",
+                false,
+                "Uber Eats",
+                false,
+            ),
+            (
+                "commande-moi un tacos sur Uber Eat",
+                false,
+                "Uber Eats",
+                false,
+            ),
+            (
+                "cherche une vidéo de chat sur YouTube",
+                false,
+                "YouTube",
+                false,
+            ),
         ] {
             assert_eq!(found(words, complete), Some((name.into(), only)), "{words}");
         }
@@ -327,6 +402,9 @@ mod tests {
             ("ouvre Uber", false),
             ("ouvre Google", false),
             ("ouvre Google Safari", true),
+            ("cherche un vélo sur Google", false),
+            ("commande un livre sur les chats", true),
+            ("cherche Amazon", true),
             ("ouvre Safari non", false),
             // Not a request to open it.
             ("n'ouvre pas Safari", true),

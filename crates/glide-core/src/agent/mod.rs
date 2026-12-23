@@ -68,10 +68,11 @@ const MAX_LIMIT_WAIT: Duration = Duration::from_secs(65);
 const LISTEN_PATIENCE: Duration = Duration::from_secs(8);
 /// Once new words arrive, how long to gather more before the next turn: one
 /// turn per word would cost much and help little.
-const LISTEN_GATHER: Duration = Duration::from_millis(250);
-/// When the last turn found nothing to do, how many more words are worth
-/// another one while the user goes on talking.
-const WORTH_A_LOOK: usize = 3;
+const LISTEN_GATHER: Duration = Duration::from_millis(60);
+/// How many of the last words the fast model looks for on the screen.
+const LATEST_WORDS: usize = 5;
+/// How long a `wait` can last while the user talks: their next words end it.
+const WAIT_FOR_WORDS_MS: u64 = 3000;
 /// How long the planner's instructions stay in its provider's cache, nearly.
 const CACHE_KEPT: Duration = Duration::from_secs(270);
 /// How long an action planned on a pause waits for the end of the sentence.
@@ -323,8 +324,10 @@ impl Agent {
         let cancel = CancellationToken::new();
         let agent = self.clone();
         let token = cancel.clone();
+        let own = Some(cmd_tx.downgrade());
         let join = tokio::spawn(async move {
             let mut run = Run::new(&agent, goal, ev_tx, cmd_rx, token);
+            run.to_self = own;
             if let Some(pause) = listening {
                 run.listening = true;
                 run.paused = pause;
@@ -394,6 +397,8 @@ struct Run<'a> {
     /// The planner was last told that the user was still talking: it may have
     /// answered only that it waits.
     told_talking: bool,
+    /// …and that turn brought no word that says something.
+    asked_idle: bool,
     /// When the planner was last asked.
     asked_at: Instant,
     /// What the words just heard ask to open, to be done at once.
@@ -432,9 +437,6 @@ struct Run<'a> {
     unanswered: Option<String>,
     /// How many times it was asked again after talk that did not answer it.
     asked_again: u32,
-    /// The model saw nothing to do in what the user is saying: wait for the
-    /// end of the sentence rather than show it each new word.
-    hold_partials: bool,
     /// Steps allowed before the agent must check with the user…
     limit: u32,
     /// …which it was told to do.
@@ -444,6 +446,17 @@ struct Run<'a> {
     /// As they were when the task started.
     preferences: Vec<Preference>,
     default_browser: Option<String>,
+    /// Where a fast answer about words being said comes back.
+    to_self: Option<mpsc::WeakUnboundedSender<UserCommand>>,
+    /// The screen the planner has, for the fast model to look words up in.
+    seen: Option<Arc<Observation>>,
+    /// The words it was last asked about.
+    looked_up: String,
+    /// What it found that the user names: element, name, words.
+    named: Option<(ElementId, String, String)>,
+    /// What was pressed already, by its own name or the one it stands for:
+    /// the fast model presses nothing twice.
+    tapped: Vec<String>,
     /// What the user refused, with how often it was tried again since.
     declined: Vec<(String, u32)>,
     /// Orders and payments tried since the user last spoke: site and button.
@@ -473,10 +486,14 @@ impl<'a> Run<'a> {
             performed: Vec::new(),
             unanswered: None,
             asked_again: 0,
-            hold_partials: false,
             limit: agent.cfg.agent.max_steps,
             over_limit: false,
             noted: Vec::new(),
+            to_self: None,
+            seen: None,
+            looked_up: String::new(),
+            named: None,
+            tapped: Vec::new(),
             declined: Vec::new(),
             bought: Vec::new(),
             resumed: false,
@@ -495,6 +512,7 @@ impl<'a> Run<'a> {
             on_trust: false,
             nothing_more: false,
             told_talking: false,
+            asked_idle: false,
             asked_at: Instant::now(),
             leap: None,
             leapt: false,
@@ -659,7 +677,6 @@ impl<'a> Run<'a> {
         // A new instruction can make a refused action welcome again.
         self.declined.clear();
         self.bought.clear();
-        self.hold_partials = false;
         self.said.push(text.clone());
         self.pending_user_text.push(format!("User update: {text}"));
     }
@@ -688,11 +705,11 @@ impl<'a> Run<'a> {
             }
             self.heard = text;
             self.find_leap(&self.heard.clone(), self.paused);
+            self.look_up();
             return changed;
         }
         self.listening = false;
         self.paused = false;
-        self.hold_partials = false;
         self.heard.clear();
         let shown = std::mem::take(&mut self.shown);
         if text.is_empty() {
@@ -754,21 +771,34 @@ impl<'a> Run<'a> {
             || self.heard != self.shown
             || !self.pending_user_text.is_empty()
             || self.leap.is_some()
+            || self.named.is_some()
+    }
+
+    /// In the middle of a sentence, new words that say something: a turn read
+    /// on "avec de la" would only make the next word wait.
+    fn grown(&self) -> bool {
+        telling_words(&self.heard) > telling_words(&self.shown)
+            || !extends(&self.shown, &self.heard)
+    }
+
+    /// The planner has something new to hear, rather than go on waiting.
+    fn said_more(&self) -> bool {
+        // Told that they were talking, it was waiting for the end.
+        let over = self.told_talking && !self.listening;
+        over || self.has_news() || (self.listening && self.grown())
     }
 
     /// The planner thinks it is done but the user is still talking: wait for
     /// their words. `Ok(true)`: there is more to do; `Ok(false)`: they ended
     /// without asking more, or went quiet for too long.
     async fn wait_for_more(&mut self) -> Result<bool> {
-        let count = |t: &str| word_keys(t).len();
         let new = |r: &Self| {
-            let grown = || count(&r.heard) >= count(&r.shown) + WORTH_A_LOOK;
-            let held = r.hold_partials && r.listening && !r.paused && !grown();
-            (r.heard != r.shown && !held) || !r.pending_user_text.is_empty()
+            let midway = r.listening && !r.paused;
+            (r.heard != r.shown && (!midway || r.grown())) || !r.pending_user_text.is_empty()
         };
         let mut gathering: Option<Instant> = None;
         loop {
-            if self.leap.is_some() {
+            if self.leap.is_some() || self.named.is_some() {
                 return Ok(true);
             }
             if new(self) {
@@ -820,6 +850,23 @@ impl<'a> Run<'a> {
                 });
                 Ok(matches!(self.wait_resume().await?, Interrupt::Redirect))
             }
+            UserCommand::Named {
+                element,
+                name,
+                words,
+            } => {
+                // Taken back since, or done already.
+                let current = extends(&words, &self.heard) && self.listening;
+                let new = self.seen.as_ref().is_some_and(|o| {
+                    let what = stands_for(o, element);
+                    what.is_some_and(|w| !self.tapped.contains(&w))
+                        && crate::safety::is_light_click(&click_on(element), o)
+                });
+                if current && new {
+                    self.named = Some((element, name, words));
+                }
+                Ok(false)
+            }
             UserCommand::Resume | UserCommand::Confirm { .. } => Ok(false),
         }
     }
@@ -831,7 +878,52 @@ impl<'a> Run<'a> {
         // Told that they were still talking, it would only answer that it waits.
         let misled = self.told_talking && self.asked_at.elapsed() < WORTH_ASKING_ANEW;
         let quiet = self.listening && self.paused && (!same || misled);
-        quiet || !self.pending_user_text.is_empty() || self.leap.is_some()
+        // Asked with nothing new to say, just before a word that matters.
+        let midway = self.listening && !self.paused && self.asked_idle && self.grown();
+        let found = self.leap.is_some() || self.named.is_some();
+        quiet || midway || found || !self.pending_user_text.is_empty()
+    }
+
+    /// Ask the fast model whether the words just said name something on the
+    /// screen: it answers in a tenth of the time the planner needs.
+    fn look_up(&mut self) {
+        let (Some(judge), Some(obs), Some(back)) = (
+            self.agent.judge.clone(),
+            self.seen.clone(),
+            self.to_self.clone(),
+        ) else {
+            return;
+        };
+        if !extends(&self.looked_up, &self.heard) {
+            self.looked_up.clear();
+        }
+        if self.leap.is_some() || telling_words(&self.heard) <= telling_words(&self.looked_up) {
+            return;
+        }
+        self.looked_up = self.heard.clone();
+        let words = self.heard.clone();
+        let tapped = self.tapped.clone();
+        let fast = &self.cfg().fast;
+        let limit = Duration::from_millis(fast.timeout_ms);
+        let sure = fast.fast_path_min_confidence.min(fastpath::MIN_NAMED);
+        tokio::spawn(async move {
+            let said: Vec<&str> = words.split_whitespace().collect();
+            let done = |id| stands_for(&obs, id).is_some_and(|w| tapped.contains(&w));
+            let latest = said[said.len().saturating_sub(LATEST_WORDS)..].join(" ");
+            let asked = fastpath::named(judge.as_ref(), &words, &latest, done, &obs, sure);
+            let Ok(Ok(Some(element))) = tokio::time::timeout(limit, asked).await else {
+                return;
+            };
+            let all = || obs.elements.iter().chain(&obs.beyond);
+            let name = all().find(|e| e.id == element).and_then(|e| e.name.clone());
+            if let (Some(name), Some(back)) = (name, back.upgrade()) {
+                let _ = back.send(UserCommand::Named {
+                    element,
+                    name,
+                    words,
+                });
+            }
+        });
     }
 
     /// Look in what was heard for something to open at once.
@@ -886,19 +978,54 @@ impl<'a> Run<'a> {
         Ok(Some(leap.only))
     }
 
+    /// Press what the user has just named. `Some`: done, and what to tell the
+    /// planner.
+    async fn press_named(&mut self, obs: &Observation) -> Result<Option<String>> {
+        let Some((element, name, words)) = self.named.take() else {
+            return Ok(None);
+        };
+        let action = click_on(element);
+        // The screen may have changed since: the same thing must still be there.
+        let mut all = obs.elements.iter().chain(&obs.beyond);
+        let there = all.any(|e| e.id == element && e.name.as_deref() == Some(name.as_str()));
+        if !there || !crate::safety::is_light_click(&action, obs) {
+            return Ok(None);
+        }
+        self.tapped.extend(stands_for(obs, element));
+        let done = self.perform(&action, obs, Route::FastPath, Some(0.0)).await;
+        let what = self.instead.take();
+        match done {
+            Ok(Exec::Executed) => {}
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            _ => return Ok(None),
+        }
+        self.clicked.push(element);
+        let what = what.unwrap_or_else(|| action.describe(Some(obs)));
+        tracing::info!("done as soon as it was heard: {what}");
+        Ok(Some(format!(
+            "Just done for you when they said \"{words}\": {what}. Do not do it again; if it is \
+             not what they meant, undo it. Go on with the rest."
+        )))
+    }
+
     /// The same once the planner has a turn to read: with the new screen.
     async fn leap_and_look(
         &mut self,
         obs: &mut Observation,
         messages: &mut Vec<ChatMessage>,
     ) -> Result<()> {
-        let Some(name) = self.leap.as_ref().map(|l| l.name.clone()) else {
+        let (note, after) = if let Some(name) = self.leap.as_ref().map(|l| l.name.clone()) {
+            self.named = None;
+            if self.take_leap(obs).await?.is_none() {
+                return Ok(());
+            }
+            (just_opened(&name), After::Launch)
+        } else if let Some(note) = self.press_named(obs).await? {
+            (note, After::Command)
+        } else {
             return Ok(());
         };
-        if self.take_leap(obs).await?.is_none() {
-            return Ok(());
-        }
-        let mut new = self.observe_settled(obs, After::Launch).await?;
+        let mut new = self.observe_settled(obs, after).await?;
         if let Some(app) = new_app(obs, &new) {
             self.opened
                 .push(format!("the app {app}, which had no window before"));
@@ -919,10 +1046,9 @@ impl<'a> Run<'a> {
             messages.push(turn);
         }
         if let Some(turn) = messages.last_mut() {
-            turn.content.push(ContentPart::Text {
-                text: just_opened(&name),
-            });
+            turn.content.push(ContentPart::Text { text: note });
         }
+        self.seen = Some(Arc::new(new.clone()));
         *obs = new;
         Ok(())
     }
@@ -931,7 +1057,8 @@ impl<'a> Run<'a> {
     /// really said nothing else. Otherwise the end of their sentence would
     /// start the same task again.
     async fn sentence_over(&mut self) -> Result<bool> {
-        while self.listening {
+        // They go on: what comes next is for now, not for the end.
+        while self.listening && (self.paused || !self.grown()) && self.named.is_none() {
             match tokio::time::timeout(PAUSE_PATIENCE, self.commands.recv()).await {
                 Ok(Some(cmd)) => {
                     self.apply_command(cmd).await?;
@@ -965,9 +1092,11 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Before an action planned on words heard at a pause: whether they were
-    /// the whole sentence. What only moves around does not wait to know, nor
-    /// does a click that can be undone, as long as the user stays quiet.
+    /// Before an action planned on words heard at a pause, or in the middle of
+    /// a sentence: whether they were all of it. What only moves around does not
+    /// wait to know, nor does a click that can be undone. While the user goes
+    /// on talking, what can be typed over does not either: they expect to see
+    /// it done as they speak, and their next words correct it.
     async fn trust_confirmed(&mut self, action: &Action, obs: &Observation) -> Result<bool> {
         let harmless = matches!(
             action,
@@ -977,12 +1106,16 @@ impl<'a> Run<'a> {
                 | Action::Scroll { .. }
                 | Action::Wait { .. }
         );
-        if !self.on_trust || harmless {
+        let midway = self.told_talking;
+        if !(self.on_trust || midway) || harmless {
             return Ok(true);
         }
         let mut changed = self.drain_commands().await?;
-        let light = crate::safety::is_light_click(action, obs);
-        if light && !changed && self.listening && self.paused {
+        let light = match midway {
+            true => crate::safety::is_reversible(action, obs),
+            false => crate::safety::is_light_click(action, obs) && self.listening && self.paused,
+        };
+        if light && !changed {
             return Ok(true);
         }
         let deadline = tokio::time::Instant::now() + PAUSE_PATIENCE;
@@ -1022,6 +1155,10 @@ impl<'a> Run<'a> {
         }
         self.on_trust = self.listening && self.paused;
         self.told_talking = self.listening && !self.paused;
+        self.asked_idle = match more {
+            true => !self.grown(),
+            false => telling_words(&self.heard) == 0,
+        };
         if !self.listening {
             return text;
         }
@@ -1033,7 +1170,8 @@ impl<'a> Run<'a> {
                     self.heard
                 ),
                 false => format!(
-                    "The user is still talking. What they said so far: {}\n\n",
+                    "The user is still talking. What they said so far: {}\n\
+                     Do now all that these words already ask for.\n\n",
                     self.heard
                 ),
             });
@@ -1175,14 +1313,22 @@ impl<'a> Run<'a> {
     }
 
     /// Wait for the screen to change from `before` and settle, `ms` at most.
-    async fn wait_for_change(&mut self, before: &Observation, ms: u64) -> Result<()> {
+    /// The user's next words end it too: then `true`.
+    async fn wait_for_change(&mut self, before: &Observation, ms: u64) -> Result<bool> {
         let start = Instant::now();
-        let limit = Duration::from_millis(ms);
+        let limit = Duration::from_millis(match self.told_talking && self.listening {
+            true => ms.max(WAIT_FOR_WORDS_MS),
+            false => ms,
+        });
         let quiet = self.cfg().agent.settle_ms.max(150);
         let mut last = before.fingerprint();
         let mut since: Option<Instant> = None;
         while start.elapsed() < limit {
             tokio::time::sleep(SETTLE_POLL).await;
+            self.drain_commands().await?;
+            if self.said_more() {
+                return Ok(true);
+            }
             let fp = self.observe().await?.fingerprint();
             if fp != last {
                 last = fp;
@@ -1191,7 +1337,7 @@ impl<'a> Run<'a> {
                 break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn can_see(&self) -> bool {
@@ -1402,7 +1548,11 @@ impl<'a> Run<'a> {
                 tracing::debug!(step = self.step, "to the model:\n{}", turn_text(turn));
             }
             let t_model = Instant::now();
+            self.seen = Some(Arc::new(obs.clone()));
             self.drain_commands().await?;
+            if self.listening {
+                self.look_up();
+            }
             if self.has_news() {
                 // Said while the screen was read or the fast model decided.
                 early = None;
@@ -1645,7 +1795,9 @@ impl<'a> Run<'a> {
                                 }
                                 if let (Action::Wait { ms }, false) = (&action, launched) {
                                     // Until something happens, `ms` at most.
-                                    self.wait_for_change(&obs, *ms).await?;
+                                    if self.wait_for_change(&obs, *ms).await? {
+                                        skip_rest = Some("the user said more");
+                                    }
                                     act_ms += t_act.elapsed().as_millis() as u64;
                                     results.push(result("ok".into(), false));
                                     continue;
@@ -1726,6 +1878,7 @@ impl<'a> Run<'a> {
                                             ..
                                         } = &action
                                         {
+                                            self.tapped.extend(stands_for(&obs, *element));
                                             if self.instead.is_none() {
                                                 self.clicked.push(*element);
                                             }
@@ -1848,11 +2001,6 @@ impl<'a> Run<'a> {
                 let awaiting = self.awaiting_user();
                 if awaiting {
                     tracing::info!("the model is done for now, the user is still talking: waiting");
-                }
-                if awaiting && ui_actions == 0 {
-                    // Nothing in it for the task so far (talk to someone
-                    // else, a hesitation): no need to ask again at each word.
-                    self.hold_partials = true;
                 }
                 let more = awaiting && self.wait_for_more().await?;
                 if awaiting {
@@ -2911,6 +3059,147 @@ fn word_keys(text: &str) -> Vec<String> {
 fn extends(old: &str, new: &str) -> bool {
     let (old, new) = (word_keys(old), word_keys(new));
     new.starts_with(&old)
+}
+
+fn click_on(element: ElementId) -> Action {
+    Action::Click {
+        target: Target::Element { element },
+        button: MouseButton::Left,
+        count: 1,
+        with: Vec::new(),
+    }
+}
+
+/// What a click on it is about: "Tenders" for its name as for its "+".
+fn stands_for(obs: &Observation, id: ElementId) -> Option<String> {
+    let mut all = obs.elements.iter().chain(&obs.beyond);
+    let e = all.find(|e| e.id == id)?;
+    e.about.as_ref().or(e.name.as_ref()).map(|n| letters(n))
+}
+
+/// How many of the words say something of what is asked, rather than lead on
+/// to it: none in "alors je veux avec de la".
+fn telling_words(text: &str) -> usize {
+    const LEADING: &[&str] = &[
+        "le",
+        "la",
+        "les",
+        "l",
+        "un",
+        "une",
+        "des",
+        "du",
+        "de",
+        "d",
+        "au",
+        "aux",
+        "à",
+        "a",
+        "en",
+        "dans",
+        "sur",
+        "sous",
+        "pour",
+        "par",
+        "avec",
+        "et",
+        "ou",
+        "puis",
+        "après",
+        "aussi",
+        "ensuite",
+        "mon",
+        "ma",
+        "mes",
+        "ton",
+        "ta",
+        "tes",
+        "son",
+        "sa",
+        "ses",
+        "ce",
+        "cette",
+        "ces",
+        "ça",
+        "c",
+        "est",
+        "cest",
+        "jai",
+        "sil",
+        "dun",
+        "dune",
+        "quil",
+        "jaimerais",
+        "qui",
+        "que",
+        "qu",
+        "je",
+        "j",
+        "tu",
+        "il",
+        "elle",
+        "on",
+        "me",
+        "m",
+        "te",
+        "t",
+        "moi",
+        "toi",
+        "s",
+        "y",
+        "sans",
+        "alors",
+        "donc",
+        "ok",
+        "bon",
+        "bah",
+        "ben",
+        "euh",
+        "heu",
+        "hum",
+        "genre",
+        "voilà",
+        "plaît",
+        "peux",
+        "peut",
+        "veux",
+        "voudrais",
+        "aimerais",
+        "faudrait",
+        "faut",
+        "ai",
+        "the",
+        "an",
+        "to",
+        "in",
+        "of",
+        "for",
+        "with",
+        "and",
+        "or",
+        "then",
+        "my",
+        "your",
+        "this",
+        "that",
+        "i",
+        "you",
+        "also",
+        "so",
+        "um",
+        "uh",
+        "can",
+        "could",
+        "want",
+        "would",
+        "like",
+        "please",
+    ];
+    let words = word_keys(text);
+    words
+        .iter()
+        .filter(|w| !LEADING.contains(&w.as_str()))
+        .count()
 }
 
 /// The same words, give or take the spelling of a name: "Nancy" and "Nanci",
